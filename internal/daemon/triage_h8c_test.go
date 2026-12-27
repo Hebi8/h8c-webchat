@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/h8c-webchat/internal/config"
 	"github.com/Hebi8/h8c-webchat/internal/h8c"
@@ -35,7 +37,7 @@ func startMockH8C(t *testing.T, handler http.Handler) string {
 	return sock
 }
 
-func TestTriagePromotionAndH8CSink(t *testing.T) {
+func TestDefaultCaptureH8CSinkAndTriageBlocks(t *testing.T) {
 	var mu sync.Mutex
 	var ingested []string
 	var lastReq h8c.WebchatRequest
@@ -113,8 +115,17 @@ func TestTriagePromotionAndH8CSink(t *testing.T) {
 		t.Fatalf("expected h8c_online=true, got %s (err=%v)", bodyH, err)
 	}
 
+	// 1. Auto-discovered account (default (*,*) inject_mode=manual, discovered=true) pushes immediately to h8c!
+	resDisc, _ := doJSON(t, client, http.MethodPut, baseURL+"/api/v1/accounts", tok, baseURL, "", store.Account{
+		Provider: "gemini", AccountKey: "gemini:u0_new", Label: "Primary", Discovered: true,
+	})
+	if resDisc.StatusCode != http.StatusOK {
+		t.Fatalf("discover account status=%d", resDisc.StatusCode)
+	}
+
 	conv := transcript.Conversation{
-		Provider: "gemini", ConvID: "c_manual_1", AccountKey: "u0", Title: "Manual Triage",
+		Provider: "gemini", ConvID: "c_default_1", AccountKey: "gemini:u0_new", Title: "Default Capture",
+		UpdatedAtMs: 1000,
 		Messages: []transcript.Message{
 			{TurnKey: "1", Seq: 1, Role: "user", Text: "hello"},
 			{TurnKey: "2", Seq: 2, Role: "tool", Text: "ok"},
@@ -125,19 +136,10 @@ func TestTriagePromotionAndH8CSink(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("upsert status=%d body=%s", res.StatusCode, body)
 	}
-
-	// Default wildcard route is manual -> stays pending_triage until promoted.
-	sess, err := db.GetSession("gemini:c_manual_1")
-	if err != nil || sess.TriageState != store.TriagePending {
-		t.Fatalf("expected pending_triage, got %+v err=%v", sess, err)
-	}
-
-	// Promote via POST /api/v1/sessions/triage.
-	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions/triage", tok, baseURL, "", map[string]any{
-		"provider": "gemini", "conversation_id": "c_manual_1", "action": "promote_h8c",
-	})
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("triage status=%d body=%s", res.StatusCode, body)
+	wantKey := "webchat:gemini:c_5fdefault_5f1"
+	sess, err := db.GetSession("gemini:c_default_1")
+	if err != nil || sess.TriageState != store.TriagePromoted || sess.H8CKey != wantKey || sess.H8CRev != 1 {
+		t.Fatalf("expected immediate promoted_h8c on default discovered account, got %+v err=%v", sess, err)
 	}
 	mu.Lock()
 	if len(lastReq.Messages) != 3 || lastReq.Messages[1].Role != "tool" || lastReq.Messages[2].Kind != "meta" {
@@ -145,84 +147,237 @@ func TestTriagePromotionAndH8CSink(t *testing.T) {
 		t.Fatalf("expected tool role and approval echo kind=meta preserved in h8c ingest, got %+v", lastReq.Messages)
 	}
 	mu.Unlock()
-	sess, _ = db.GetSession("gemini:c_manual_1")
-	wantKey := "webchat:gemini:c_5fmanual_5f1"
-	if sess.TriageState != store.TriagePromoted || sess.H8CKey != wantKey || sess.H8CRev != 1 {
-		t.Fatalf("expected promoted_h8c state with %s, got %+v", wantKey, sess)
-	}
 
-	// Second MV3 upsert on manual account auto-syncs rev 2 because thread is already promoted_h8c.
+	// 2. Even with inject_mode=off and compile_policy=archive_only, raw archiving to h8c continues!
+	if _, err := db.UpsertAccount(store.Account{Provider: "gemini", AccountKey: "gemini:u0_new", CompilePolicy: "archive_only", InjectMode: "off"}); err != nil {
+		t.Fatal(err)
+	}
+	conv.UpdatedAtMs = 2000
 	conv.Messages = append(conv.Messages, transcript.Message{TurnKey: "4", Seq: 4, Role: "user", Text: "follow-up"})
 	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", conv)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("second upsert status=%d body=%s", res.StatusCode, body)
 	}
-	sess, _ = db.GetSession("gemini:c_manual_1")
+	sess, _ = db.GetSession("gemini:c_default_1")
 	if sess.H8CRev != 2 {
-		t.Fatalf("expected manual-account promoted session to auto-sync rev 2, got h8c_rev=%d", sess.H8CRev)
+		t.Fatalf("expected archive_only+off account to still archive rev 2 to h8c, got h8c_rev=%d", sess.H8CRev)
 	}
 
-	// Switching account to archive_only blocks rev 3 from syncing to h8c.
-	if _, err := db.UpsertAccount(store.Account{Provider: "gemini", AccountKey: "u0", CompilePolicy: "archive_only", InjectMode: "manual"}); err != nil {
-		t.Fatal(err)
-	}
-	conv.Messages = append(conv.Messages, transcript.Message{TurnKey: "5", Seq: 5, Role: "user", Text: "private"})
-	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", conv)
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("third upsert status=%d body=%s", res.StatusCode, body)
-	}
-	sess, _ = db.GetSession("gemini:c_manual_1")
-	if sess.H8CRev != 2 {
-		t.Fatalf("expected archive_only to stop rev 3 from syncing to h8c, got h8c_rev=%d", sess.H8CRev)
-	}
-
-	// Filter GET /api/v1/sessions?triage_state=promoted_h8c.
-	res, body = doJSON(t, client, http.MethodGet, baseURL+"/api/v1/sessions?triage_state=promoted_h8c", tok, baseURL, "", nil)
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("list filtered status=%d body=%s", res.StatusCode, body)
-	}
-	var filtered []store.Session
-	if err := json.Unmarshal(body, &filtered); err != nil || len(filtered) != 1 {
-		t.Fatalf("expected 1 promoted session, got %d (%s)", len(filtered), body)
-	}
-
-	// Forget on remote node must NOT purge local session.
-	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/h8c/forget", tok, baseURL, "", map[string]string{
-		"key": wantKey,
+	// 3. Explicit local_only triage tombstone blocks subsequent automatic pushes until explicitly promoted.
+	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions/triage", tok, baseURL, "", map[string]any{
+		"provider": "gemini", "conversation_id": "c_default_1", "action": "local_only",
 	})
 	if res.StatusCode != http.StatusOK {
+		t.Fatalf("local_only triage status=%d body=%s", res.StatusCode, body)
+	}
+	conv.UpdatedAtMs = 3000
+	conv.Messages = append(conv.Messages, transcript.Message{TurnKey: "5", Seq: 5, Role: "user", Text: "stay local"})
+	if res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", conv); res.StatusCode != http.StatusOK {
+		t.Fatalf("local_only upsert status=%d body=%s", res.StatusCode, body)
+	}
+	sess, _ = db.GetSession("gemini:c_default_1")
+	if sess.TriageState != store.TriageLocalOnly || sess.H8CRev != 2 {
+		t.Fatalf("expected local_only to block auto push, got %+v", sess)
+	}
+
+	// Explicit promote_h8c pushes rev 3 again.
+	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions/triage", tok, baseURL, "", map[string]any{
+		"provider": "gemini", "conversation_id": "c_default_1", "action": "promote_h8c",
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("promote triage status=%d body=%s", res.StatusCode, body)
+	}
+	sess, _ = db.GetSession("gemini:c_default_1")
+	if sess.TriageState != store.TriagePromoted || sess.H8CRev != 3 {
+		t.Fatalf("expected promoted_h8c rev 3, got %+v", sess)
+	}
+
+	// 4. Forget on remote node must NOT purge local session; forget on local node marks purged_410.
+	if res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/h8c/forget", tok, baseURL, "", map[string]string{
+		"key": wantKey,
+	}); res.StatusCode != http.StatusOK {
 		t.Fatalf("remote forget status=%d body=%s", res.StatusCode, body)
 	}
-	sess, _ = db.GetSession("gemini:c_manual_1")
+	sess, _ = db.GetSession("gemini:c_default_1")
 	if sess.TriageState != store.TriagePromoted {
 		t.Fatalf("remote-resolved forget must not purge local session, got %+v", sess)
 	}
-
-	// Forget on local node n1 marks local session purged_410.
-	res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/h8c/forget", tok, baseURL, "", map[string]string{
+	if res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/h8c/forget", tok, baseURL, "", map[string]string{
 		"node": "n1", "key": wantKey,
-	})
-	if res.StatusCode != http.StatusOK {
+	}); res.StatusCode != http.StatusOK {
 		t.Fatalf("forget status=%d body=%s", res.StatusCode, body)
 	}
-	sess, _ = db.GetSession("gemini:c_manual_1")
+	sess, _ = db.GetSession("gemini:c_default_1")
 	if sess.TriageState != store.TriagePurged410 {
 		t.Fatalf("expected purged_410 after local forget, got %+v", sess)
 	}
 
-	// H8C status proxy check.
-	if res, body = doJSON(t, client, http.MethodGet, baseURL+"/api/v1/h8c/status", tok, baseURL, "", nil); res.StatusCode != http.StatusOK {
-		t.Fatalf("h8c status=%d body=%s", res.StatusCode, body)
+	// 5. External h8s config.json compile_policy=skip blocks pushing to h8c.
+	if err := os.MkdirAll(paths.H8SConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{
+		"web_accounts": [{"provider":"claude","account_key":"claude:private","compile_policy":"skip"}]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skipConv := transcript.Conversation{
+		Provider: "claude", ConvID: "c_skip_1", AccountKey: "claude:private", UpdatedAtMs: 1000,
+		Messages: []transcript.Message{{TurnKey: "1", Seq: 1, Role: "user", Text: "skip me"}},
+	}
+	if res, body = doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", skipConv); res.StatusCode != http.StatusOK {
+		t.Fatalf("skip upsert status=%d body=%s", res.StatusCode, body)
+	}
+	skipSess, _ := db.GetSession("claude:c_skip_1")
+	if skipSess.TriageState != store.TriagePending || skipSess.H8CRev != 0 {
+		t.Fatalf("expected compile_policy=skip to block h8c push, got %+v", skipSess)
 	}
 
-	// ShouldAutoPromote matrix.
-	if !store.ShouldAutoPromote(store.Account{CompilePolicy: "archive_only", InjectMode: "auto"}, store.TriagePending) {
-		t.Fatalf("expected {archive_only, auto} to auto-promote to h8c")
+	// 6. ShouldAutoPromote matrix.
+	if !store.ShouldAutoPromote(store.Account{CompilePolicy: "compile", InjectMode: "manual", Discovered: true}, store.TriagePending) {
+		t.Fatalf("expected default discovered manual account to archive to h8c")
 	}
-	if store.ShouldAutoPromote(store.Account{CompilePolicy: "archive_only", InjectMode: "manual"}, store.TriagePending) {
-		t.Fatalf("expected {archive_only, manual} to stay blocked from h8c")
+	if !store.ShouldAutoPromote(store.Account{CompilePolicy: "archive_only", InjectMode: "off"}, store.TriagePending) {
+		t.Fatalf("expected archive_only + inject_mode=off to archive to h8c")
 	}
-	if store.ShouldAutoPromote(store.Account{CompilePolicy: "archive_only", InjectMode: "manual"}, store.TriagePromoted) {
-		t.Fatalf("expected {archive_only, manual} to hard-block even promoted sessions")
+	if store.ShouldAutoPromote(store.Account{CompilePolicy: "skip"}, store.TriagePending) {
+		t.Fatalf("expected skip policy to block h8c push")
+	}
+	if store.ShouldAutoPromote(store.Account{CompilePolicy: "compile"}, store.TriagePurged410) {
+		t.Fatalf("expected purged_410 tombstone to block h8c push")
+	}
+}
+
+func TestTransientH8COutageBackfillsStrandedSessionsOnPullAndSync(t *testing.T) {
+	var failOutage atomic.Bool
+	failOutage.Store(true)
+
+	var mu sync.Mutex
+	pushed := map[string]int{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"n1","name":"mac-local","protocol":1}`))
+	})
+	mux.HandleFunc("POST /v1/sessions/webchat", func(w http.ResponseWriter, r *http.Request) {
+		if failOutage.Load() {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var req h8c.WebchatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		pushed[req.Key]++
+		rev := int64(pushed[req.Key])
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(h8c.WebchatResponse{OK: true, NodeID: "n1", Key: req.Key, Rev: rev, Count: len(req.Messages), Changed: true})
+	})
+	sock := startMockH8C(t, mux)
+
+	home := t.TempDir()
+	paths := makeIsolatedPaths(t, home, map[string]string{"H8C_SOCKET": sock})
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv, err := NewServer(Config{ListenAddr: "127.0.0.1:0", Paths: paths, Store: db, PairingToken: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	baseURL, errCh, err := srv.Start(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Capture two sessions while h8c returns 503, then advance extension cursor to 2000 / idle.
+	for _, item := range []struct {
+		id string
+		ts int64
+	}{
+		{"c_outage_1", 1000},
+		{"c_outage_2", 2000},
+	} {
+		conv := transcript.Conversation{
+			Provider: "chatgpt", ConvID: item.id, AccountKey: "chatgpt:acct1", UpdatedAtMs: item.ts,
+			Messages: []transcript.Message{{TurnKey: "1", Seq: 1, Role: "user", Text: item.id}},
+		}
+		res, body := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", conv)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("upsert %s during outage status=%d body=%s", item.id, res.StatusCode, body)
+		}
+	}
+	resCur, _ := doJSON(t, client, http.MethodPut, baseURL+"/api/v1/sync/cursors", tok, baseURL, "", store.SyncCursor{
+		Provider: "chatgpt", AccountKey: "chatgpt:acct1", Stream: "history", WatermarkMs: 2000, Status: "idle",
+	})
+	if resCur.StatusCode != http.StatusOK {
+		t.Fatalf("cursor put status=%d", resCur.StatusCode)
+	}
+	mu.Lock()
+	if len(pushed) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 pushes during 503 outage, got %+v", pushed)
+	}
+	mu.Unlock()
+
+	// Recover h8c and trigger POST /api/v1/sync/pull -> BOTH stranded sessions must be delivered!
+	failOutage.Store(false)
+	resPull, bodyPull := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sync/pull", tok, baseURL, "", map[string]string{})
+	if resPull.StatusCode != http.StatusOK {
+		t.Fatalf("pull status=%d body=%s", resPull.StatusCode, bodyPull)
+	}
+	k1 := h8c.FormatWebchatKey("chatgpt", "c_outage_1")
+	k2 := h8c.FormatWebchatKey("chatgpt", "c_outage_2")
+	mu.Lock()
+	got1, got2 := pushed[k1], pushed[k2]
+	mu.Unlock()
+	if got1 != 1 || got2 != 1 {
+		t.Fatalf("expected both stranded sessions pushed on pull recovery, got %s=%d %s=%d", k1, got1, k2, got2)
+	}
+
+	// Second outage on a 3rd session + recovery via normal incremental GET /api/v1/sync/state (no pull).
+	failOutage.Store(true)
+	conv3 := transcript.Conversation{
+		Provider: "chatgpt", ConvID: "c_outage_3", AccountKey: "chatgpt:acct1", UpdatedAtMs: 3000,
+		Messages: []transcript.Message{{TurnKey: "1", Seq: 1, Role: "user", Text: "c_outage_3"}},
+	}
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions", tok, baseURL, "", conv3)
+
+	failOutage.Store(false)
+	resState, _ := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/sync/state", tok, baseURL, "", nil)
+	if resState.StatusCode != http.StatusOK {
+		t.Fatalf("sync/state status=%d", resState.StatusCode)
+	}
+	k3 := h8c.FormatWebchatKey("chatgpt", "c_outage_3")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := pushed[k3]
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	got3 := pushed[k3]
+	mu.Unlock()
+	if got3 != 1 {
+		t.Fatalf("expected stranded session %s to backfill on incremental sync/state, got count=%d", k3, got3)
 	}
 }

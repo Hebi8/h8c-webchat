@@ -31,34 +31,31 @@ type Config struct {
 }
 
 type Server struct {
-	listenAddr       string
-	boundAddr        string
-	paths            config.Paths
-	store            *store.Store
-	h8c              *h8c.Client
-	pairingToken     string
-	browserDiscover  func() []browsers.Browser
-	openCmd          func(ctx context.Context, name string, args ...string) error
-	reloadedMu       sync.Mutex
-	reloadedOnce     map[string]bool
-	serveMu          sync.Mutex
-	serveCancel      context.CancelFunc
-	serveDone        chan struct{}
-	postShutdownFn   func()
-	locksMu          sync.Mutex
-	sessionLocks     map[string]*sync.Mutex
-	sweepMu          sync.Mutex
-	h8sCfgMu         sync.Mutex
-	lastH8SConfigRaw []byte
-	bgMu             sync.Mutex
-	bgClosing        bool
-	bgCtx            context.Context
-	bgCancel         context.CancelFunc
-	bgWg             sync.WaitGroup
-	nonces           *nonceBook
-	pairTickets      *pairTicketBook
-	ws               *wsHub
-	mux              *http.ServeMux
+	listenAddr      string
+	boundAddr       string
+	paths           config.Paths
+	store           *store.Store
+	h8c             *h8c.Client
+	pairingToken    string
+	browserDiscover func() []browsers.Browser
+	openCmd         func(ctx context.Context, name string, args ...string) error
+	reloadedMu      sync.Mutex
+	reloadedOnce    map[string]bool
+	serveMu         sync.Mutex
+	serveCancel     context.CancelFunc
+	serveDone       chan struct{}
+	locksMu         sync.Mutex
+	sessionLocks    map[string]*sync.Mutex
+	sweepMu         sync.Mutex
+	bgMu            sync.Mutex
+	bgClosing       bool
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	bgWg            sync.WaitGroup
+	nonces          *nonceBook
+	pairTickets     *pairTicketBook
+	ws              *wsHub
+	mux             *http.ServeMux
 }
 
 func defaultOpenCmd(ctx context.Context, name string, args ...string) error {
@@ -113,10 +110,6 @@ func NewServer(cfg Config) (*Server, error) {
 		mux:             http.NewServeMux(),
 	}
 
-	if err := s.syncH8SConfigRoutes(); err != nil {
-		log.Printf("daemon: read h8s web_accounts: %v", err)
-	}
-
 	s.registerRoutes()
 	return s, nil
 }
@@ -163,13 +156,9 @@ func (s *Server) isH8COnline(ctx context.Context) bool {
 	return s.h8c != nil && s.h8c.Ping(ctx)
 }
 
-// SchedulePostShutdown registers fn to run synchronously after the HTTP listener
-// has completely shut down and strictly before Start's errCh closes, then triggers shutdown.
-func (s *Server) SchedulePostShutdown(fn func()) {
+// ShutdownAndWait cancels the active HTTP listener and waits until it has released the port.
+func (s *Server) ShutdownAndWait() {
 	s.serveMu.Lock()
-	if fn != nil && s.postShutdownFn == nil {
-		s.postShutdownFn = fn
-	}
 	cancel := s.serveCancel
 	done := s.serveDone
 	s.serveMu.Unlock()
@@ -179,21 +168,6 @@ func (s *Server) SchedulePostShutdown(fn func()) {
 	if done != nil {
 		<-done
 	}
-}
-
-func (s *Server) runPostShutdownHook() {
-	s.serveMu.Lock()
-	fn := s.postShutdownFn
-	s.postShutdownFn = nil
-	s.serveMu.Unlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-// ShutdownAndWait cancels the active HTTP listener and waits until it has released the port.
-func (s *Server) ShutdownAndWait() {
-	s.SchedulePostShutdown(nil)
 }
 
 func (s *Server) shouldAutoReloadExtension(installID, browserID, version string) bool {
@@ -294,7 +268,6 @@ func (s *Server) Start(ctx context.Context) (string, <-chan error, error) {
 		if srvCtx.Err() != nil {
 			<-doneShutdown
 		}
-		s.runPostShutdownHook()
 		srvCancel()
 		close(errCh)
 	}()

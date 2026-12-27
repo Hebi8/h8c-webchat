@@ -4,12 +4,102 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Hebi8/h8c-webchat/internal/config"
 )
+
+func parsePlistEnv(t *testing.T, raw []byte) map[string]string {
+	t.Helper()
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	env := map[string]string{}
+	inEnv := false
+	dictDepth := 0
+	var lastKey string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			switch el.Name.Local {
+			case "dict":
+				dictDepth++
+				if dictDepth == 2 && lastKey == "EnvironmentVariables" {
+					inEnv = true
+					lastKey = ""
+				}
+			case "key":
+				var k string
+				if dec.DecodeElement(&k, &el) == nil {
+					lastKey = strings.TrimSpace(k)
+				}
+			case "string":
+				if inEnv && dictDepth == 2 && lastKey != "" {
+					var v string
+					if dec.DecodeElement(&v, &el) == nil {
+						env[lastKey] = v
+					}
+					lastKey = ""
+				}
+			}
+		case xml.EndElement:
+			if el.Name.Local == "dict" {
+				if inEnv && dictDepth == 2 {
+					inEnv = false
+				}
+				dictDepth--
+			}
+		}
+	}
+	return env
+}
+
+func TestCLIServiceLaunchAgentPreservesLegacyManagedExtDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{
+		"H8C_WEBCHAT_CONFIG_DIR", "H8C_WEBCHAT_DATA_DIR", "H8C_WEBCHAT_EXT_DIR", "H8C_WEBCHAT_TOKEN_FILE", "H8C_WEBCHAT_DB_FILE",
+		"SPINE_CLIENT_CONFIG_DIR", "SPINE_CLIENT_DATA_DIR", "SPINE_CLIENT_EXT_DIR", "SWC_CONFIG_DIR", "SWC_DATA_DIR",
+		"XDG_CONFIG_HOME", "XDG_DATA_HOME",
+	} {
+		t.Setenv(k, "")
+	}
+
+	legacyExt := filepath.Join(home, "Applications", "SpineWebChatExtension")
+	if err := os.MkdirAll(legacyExt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyData := filepath.Join(home, ".local", "share", "spine-webchat")
+	if err := os.MkdirAll(legacyData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyData, "webchat.db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := config.ResolveWithOS(os.Getenv, home, "darwin")
+	if paths.ManagedExtensionDir() != legacyExt {
+		t.Fatalf("precondition failed: ManagedExtensionDir() = %q, want %q", paths.ManagedExtensionDir(), legacyExt)
+	}
+	plist := renderLaunchAgentPlist("/Users/alice/.local/bin/h8c-webchat", "127.0.0.1:17890", home, paths, "")
+	envMap := parsePlistEnv(t, []byte(plist))
+	if envMap["H8C_WEBCHAT_EXT_DIR"] != legacyExt {
+		t.Fatalf("plist H8C_WEBCHAT_EXT_DIR = %q, want %q", envMap["H8C_WEBCHAT_EXT_DIR"], legacyExt)
+	}
+	// Resolve inside the LaunchAgent's exact environment (which also sets H8C_WEBCHAT_DATA_DIR)
+	// MUST still preserve ~/Applications/SpineWebChatExtension!
+	childPaths := config.ResolveWithOS(func(k string) string { return envMap[k] }, home, "darwin")
+	if childPaths.ManagedExtensionDir() != legacyExt {
+		t.Fatalf("LaunchAgent child ManagedExtensionDir() = %q, want %q", childPaths.ManagedExtensionDir(), legacyExt)
+	}
+}
 
 func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
 	home := t.TempDir()
@@ -97,6 +187,7 @@ func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
 		"<string>--listen</string>",
 		"<string>127.0.0.1:17890</string>",
 		"H8C_WEBCHAT_CONFIG_DIR",
+		"H8C_WEBCHAT_EXT_DIR",
 		"H8C_SOCKET",
 	} {
 		if !strings.Contains(plistText, want) {

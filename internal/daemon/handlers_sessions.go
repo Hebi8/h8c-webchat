@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"errors"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,17 +50,21 @@ func (s *Server) handleUpsertSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	unlock := s.lockKey("h8c:" + h8c.FormatWebchatKey(strings.TrimSpace(conv.Provider), strings.TrimSpace(conv.ConvID)))
-	defer unlock()
-	if err := s.syncH8SConfigRoutes(); err != nil {
-		log.Printf("daemon: sync h8s web_accounts on upsert session: %v", err)
-	}
 	rev, err := s.store.UpsertSession(conv)
 	if err != nil {
+		unlock()
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	promotedOK := false
 	if s.h8c != nil {
-		_, _ = s.promoteSessionLocked(r.Context(), conv.SessionKey(), true)
+		if _, perr := s.promoteSessionLocked(r.Context(), conv.SessionKey(), true); perr == nil {
+			promotedOK = true
+		}
+	}
+	unlock()
+	if promotedOK {
+		s.runBackgroundSweep()
 	}
 	s.notifyUI("sessions")
 	writeJSON(w, http.StatusOK, map[string]any{

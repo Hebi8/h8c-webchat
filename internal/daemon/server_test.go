@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -378,6 +379,11 @@ echo '{"xml":"<spine_context scope=\"repo:Hebi8/h8c-webchat\">hello</spine_conte
 	if err := os.WriteFile(fakeH8S, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Pre-exec once so macOS syspolicyd first-launch scanning of a freshly written script
+	// does not consume the 850ms request timeout budget under heavy parallel test load.
+	if out, err := exec.Command(fakeH8S).CombinedOutput(); err != nil {
+		t.Fatalf("warm up fake h8s: %v (%s)", err, out)
+	}
 	srv.paths.H8SBin = fakeH8S
 
 	resOff, rawOff := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:off1", tok, "", "", nil)
@@ -395,7 +401,42 @@ echo '{"xml":"<spine_context scope=\"repo:Hebi8/h8c-webchat\">hello</spine_conte
 		t.Fatalf("expected <spine_context> on preview=1 even when inject_mode=off, got %d %s", resPreview.StatusCode, rawPreview)
 	}
 
-	// 3. GET /api/v1/spine/view returns 200 OK for popup compatibility.
+	// 3. Clearing/removing h8s config.json web_accounts immediately restores local SQLite route settings.
+	if _, err := db.UpsertAccount(store.Account{
+		Provider:   "gemini",
+		AccountKey: "gemini:revert1",
+		Scope:      "workspace:general",
+		InjectMode: "off",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{
+		"web_accounts": [
+			{"provider":"gemini","account_key":"gemini:revert1","scope":"repo:Hebi8/h8c-webchat","domain":"work","inject_mode":"auto","compile_policy":"compile"}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resOver, rawOver := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:revert1", tok, "", "", nil)
+	if resOver.StatusCode != http.StatusOK || !bytes.Contains(rawOver, []byte("<spine_context")) {
+		t.Fatalf("expected external auto override to render <spine_context>, got %d %s", resOver.StatusCode, rawOver)
+	}
+
+	// Remove external override -> local inject_mode=off must take effect immediately.
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{"web_accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resRev, rawRev := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:revert1", tok, "", "", nil)
+	if resRev.StatusCode != http.StatusOK || !bytes.Contains(rawRev, []byte(`"xml":""`)) || !bytes.Contains(rawRev, []byte(`"inject_mode":"off"`)) {
+		t.Fatalf("expected clearing h8s override to restore local inject_mode=off, got %d %s", resRev.StatusCode, rawRev)
+	}
+	// Local SQLite row must remain unmodified ("off").
+	localRow, err := db.ResolveRoute("gemini", "gemini:revert1")
+	if err != nil || localRow.InjectMode != "off" {
+		t.Fatalf("local store route was unexpectedly mutated: %+v err=%v", localRow, err)
+	}
+
+	// 4. GET /api/v1/spine/view returns 200 OK for popup compatibility.
 	resView, rawView := doJSON(t, client, "GET", base+"/api/v1/spine/view", tok, "", "", nil)
 	if resView.StatusCode != http.StatusOK || !bytes.Contains(rawView, []byte(`"service":"h8c-webchat"`)) {
 		t.Fatalf("unexpected /api/v1/spine/view: %d %s", resView.StatusCode, rawView)

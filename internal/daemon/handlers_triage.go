@@ -48,10 +48,10 @@ type triageResultItem struct {
 }
 
 func resolveH8CProject(sess store.Session, route store.Account) string {
-	if s := strings.TrimSpace(sess.ScopeHint); s != "" {
+	if s := strings.TrimSpace(route.Scope); s != "" {
 		return s
 	}
-	if s := strings.TrimSpace(route.Scope); s != "" {
+	if s := strings.TrimSpace(sess.ScopeHint); s != "" {
 		return s
 	}
 	return "workspace:general"
@@ -62,7 +62,7 @@ func (s *Server) promoteSessionLocked(ctx context.Context, sessionKey string, is
 	if err != nil {
 		return triageResultItem{SessionKey: sessionKey, Error: err.Error()}, err
 	}
-	route, rerr := s.store.ResolveRoute(sess.Provider, sess.AccountKey)
+	route, rerr := s.resolveEffectiveRoute(sess.Provider, sess.AccountKey)
 	if rerr != nil {
 		return triageResultItem{SessionKey: sessionKey, TriageState: sess.TriageState, Error: rerr.Error()}, rerr
 	}
@@ -121,8 +121,8 @@ func (s *Server) promoteSessionLocked(ctx context.Context, sessionKey string, is
 	return res, nil
 }
 
-// SweepAutoPromotableSessions reads optional h8s web_accounts overrides and pushes all
-// eligible pending_triage and dirty/errored promoted_h8c sessions directly to h8c.
+// SweepAutoPromotableSessions pushes all eligible pending_triage and dirty/errored
+// promoted_h8c sessions directly to h8c using the current merged local + h8s routes.
 func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 	if s.h8c == nil {
 		return 0, nil
@@ -132,7 +132,6 @@ func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	_ = s.syncH8SConfigRoutes()
 	cands, err := s.store.ListAutoPromotableCandidates()
 	if err != nil {
 		return 0, err
@@ -142,7 +141,7 @@ func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		route, rerr := s.store.ResolveRoute(sess.Provider, sess.AccountKey)
+		route, rerr := s.resolveEffectiveRoute(sess.Provider, sess.AccountKey)
 		if rerr != nil || !store.ShouldAutoPromote(route, sess.TriageState) {
 			continue
 		}
@@ -150,6 +149,10 @@ func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 		res, perr := s.promoteSessionLocked(ctx, sess.SessionKey, true)
 		unlock()
 		if errors.Is(perr, h8c.ErrSocketUnavailable) {
+			return promoted, perr
+		}
+		var he *h8c.HTTPError
+		if errors.As(perr, &he) && he.StatusCode >= 500 {
 			return promoted, perr
 		}
 		if perr == nil && res.TriageState == store.TriagePromoted {

@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,22 +220,11 @@ func TestOneClickPairingDisabledGateReloadAndPostShutdown(t *testing.T) {
 		t.Fatalf("expected unpair frame, got %q err=%v", unpairMsg, err)
 	}
 
-	// Verify SchedulePostShutdown runs strictly after listener closes and before errCh closes.
-	var hookDoneBeforeErrCh atomic.Bool
-	srv.SchedulePostShutdown(func() {
-		if _, gerr := client.Get(base + "/api/v1/health"); gerr == nil {
-			t.Error("expected listener to be closed before post-shutdown hook runs")
-		}
-		select {
-		case <-errCh:
-			t.Error("errCh closed BEFORE post-shutdown hook completed")
-		default:
-			hookDoneBeforeErrCh.Store(true)
-		}
-	})
+	// Verify ShutdownAndWait releases the listener cleanly before returning.
+	srv.ShutdownAndWait()
 	<-errCh
-	if !hookDoneBeforeErrCh.Load() {
-		t.Fatal("expected post-shutdown hook to complete before errCh closed")
+	if _, gerr := client.Get(base + "/api/v1/health"); gerr == nil {
+		t.Fatal("expected listener to be closed after ShutdownAndWait")
 	}
 }
 

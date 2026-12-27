@@ -1,19 +1,17 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Hebi8/h8c-webchat/internal/store"
 )
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
-	if err := s.syncH8SConfigRoutes(); err != nil {
-		log.Printf("daemon: sync h8s web_accounts on list: %v", err)
-	}
-	list, err := s.store.ListAccounts()
+	list, err := s.effectiveAccounts()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -27,10 +25,13 @@ func (s *Server) handlePutAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.syncH8SConfigRoutes()
-	resolved, err := s.store.UpsertAccount(acct)
-	if err != nil {
+	if _, err := s.store.UpsertAccount(acct); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resolved, err := s.resolveEffectiveRoute(acct.Provider, acct.AccountKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.notifyUI("accounts")
@@ -70,6 +71,7 @@ func (s *Server) handleSyncState(w http.ResponseWriter, _ *http.Request) {
 		runningKeys = append(runningKeys, fmt.Sprintf("%s/%s:%s", rs.AccountKey, rs.Provider, rs.ConvID))
 	}
 	pendingChildren, _ := s.store.CountPendingChildren()
+	s.runBackgroundSweep()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cursors":             cursors,
@@ -101,6 +103,9 @@ func (s *Server) handlePutCursor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if persisted.Status == "idle" {
+		s.runBackgroundSweep()
+	}
 	s.notifyUI("sync")
 	writeJSON(w, http.StatusOK, persisted)
 }
@@ -114,5 +119,10 @@ func (s *Server) handleTriggerPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivered := s.TriggerExtensionPull(req.Provider)
+	if s.h8c != nil {
+		sweepCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		_, _ = s.SweepAutoPromotableSessions(sweepCtx)
+		cancel()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "delivered": delivered})
 }

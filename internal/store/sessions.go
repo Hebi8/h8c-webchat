@@ -191,7 +191,8 @@ func (s *Store) UpsertSession(c transcript.Conversation) (int64, error) {
 		created_at_ms = CASE WHEN sessions.created_at_ms > 0 AND (excluded.created_at_ms = 0 OR sessions.created_at_ms < excluded.created_at_ms)
 			THEN sessions.created_at_ms ELSE excluded.created_at_ms END,
 		updated_at_ms = CASE WHEN excluded.updated_at_ms > sessions.updated_at_ms THEN excluded.updated_at_ms ELSE sessions.updated_at_ms END,
-		raw_hash = excluded.raw_hash
+		raw_hash = excluded.raw_hash,
+		h8c_synced_at = 0
 	RETURNING rev`,
 		key, c.Provider, c.ConvID, c.AccountKey, c.ParentKey, spawnedInt,
 		c.Kind, c.Status, c.Title, c.Model, route.Scope, route.Domain, route.CompilePolicy,

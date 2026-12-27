@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,11 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Hebi8/h8c-webchat/internal/store"
+	"github.com/Hebi8/h8c-webchat/internal/transcript"
 )
 
 func emptyOpeningPayload(route *store.Account) map[string]any {
@@ -29,39 +31,104 @@ func emptyOpeningPayload(route *store.Account) map[string]any {
 	return payload
 }
 
-// syncH8SConfigRoutes reads optional web_accounts overrides from ~/.config/hebi8-spine/config.json
-// (read-only) and merges them into local webchat.db when config.json changes on disk.
-func (s *Server) syncH8SConfigRoutes() error {
+// loadH8SWebAccounts reads optional explicit web_accounts overrides from ~/.config/hebi8-spine/config.json
+// purely in memory (never mutating local webchat.db) so deleting an external override immediately restores local settings.
+func (s *Server) loadH8SWebAccounts() []store.Account {
 	cfgPath := s.paths.H8SConfigFile()
 	if strings.TrimSpace(cfgPath) == "" {
 		return nil
 	}
 	raw, err := os.ReadFile(cfgPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
-		return err
-	}
-
-	s.h8sCfgMu.Lock()
-	defer s.h8sCfgMu.Unlock()
-	if bytes.Equal(raw, s.lastH8SConfigRaw) {
 		return nil
 	}
 	var doc struct {
 		WebAccounts []store.Account `json:"web_accounts"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
+	if json.Unmarshal(raw, &doc) != nil || len(doc.WebAccounts) == 0 {
+		return nil
 	}
-	if len(doc.WebAccounts) > 0 {
-		if _, err := s.store.SyncExplicitAccounts(doc.WebAccounts); err != nil {
-			return err
+	out := make([]store.Account, 0, len(doc.WebAccounts))
+	for _, a := range doc.WebAccounts {
+		if a.Discovered {
+			continue
 		}
+		a.Provider = strings.TrimSpace(a.Provider)
+		a.AccountKey = strings.TrimSpace(a.AccountKey)
+		a.Label = strings.TrimSpace(a.Label)
+		a.Scope = strings.TrimSpace(a.Scope)
+		a.Domain = strings.TrimSpace(a.Domain)
+		a.InjectMode = strings.TrimSpace(a.InjectMode)
+		a.CompilePolicy = strings.TrimSpace(a.CompilePolicy)
+		if !transcript.IsProvider(a.Provider) && a.Provider != "*" {
+			continue
+		}
+		if a.AccountKey != "*" && transcript.ValidateIdentifier(a.AccountKey) != nil {
+			continue
+		}
+		if strings.ContainsFunc(a.Scope, unicode.IsControl) || strings.ContainsAny(a.Scope, "<>") {
+			continue
+		}
+		switch a.InjectMode {
+		case "", "auto", "manual", "off":
+		default:
+			continue
+		}
+		switch a.CompilePolicy {
+		case "", "compile", "archive_only", "skip", "ignore":
+		default:
+			continue
+		}
+		out = append(out, a)
 	}
-	s.lastH8SConfigRaw = append([]byte(nil), raw...)
-	return nil
+	return out
+}
+
+func mergeAccountsWithExternal(local, external []store.Account) []store.Account {
+	if len(external) == 0 {
+		return local
+	}
+	type acctKey struct{ provider, accountKey string }
+	byKey := make(map[acctKey]store.Account, len(local)+len(external))
+	for _, a := range local {
+		byKey[acctKey{a.Provider, a.AccountKey}] = a
+	}
+	for _, ext := range external {
+		k := acctKey{ext.Provider, ext.AccountKey}
+		if prev, ok := byKey[k]; ok {
+			if ext.Label == "" && prev.Label != "" {
+				ext.Label = prev.Label
+			}
+		}
+		byKey[k] = ext
+	}
+	merged := make([]store.Account, 0, len(byKey))
+	for _, a := range byKey {
+		merged = append(merged, a)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Provider != merged[j].Provider {
+			return merged[i].Provider < merged[j].Provider
+		}
+		return merged[i].AccountKey < merged[j].AccountKey
+	})
+	return merged
+}
+
+func (s *Server) effectiveAccounts() ([]store.Account, error) {
+	local, err := s.store.ListAccounts()
+	if err != nil {
+		return nil, err
+	}
+	return mergeAccountsWithExternal(local, s.loadH8SWebAccounts()), nil
+}
+
+func (s *Server) resolveEffectiveRoute(provider, accountKey string) (store.Account, error) {
+	accounts, err := s.effectiveAccounts()
+	if err != nil {
+		return store.Account{}, err
+	}
+	return store.ResolveAccounts(accounts, provider, accountKey), nil
 }
 
 func (s *Server) resolveH8SBin() string {
@@ -167,11 +234,9 @@ func (s *Server) handleSpineOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.syncH8SConfigRoutes()
-
 	var route *store.Account
 	if provider != "" && accountKey != "" {
-		resolved, err := s.store.ResolveRoute(provider, accountKey)
+		resolved, err := s.resolveEffectiveRoute(provider, accountKey)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return

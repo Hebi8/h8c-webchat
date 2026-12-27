@@ -159,7 +159,7 @@ func (s *Store) ListAutoPromotableCandidates() ([]Session, error) {
 	rows, err := s.db.Query(`SELECT ` + s.sessionColumns() + ` FROM sessions
 		WHERE triage_state = 'pending_triage'
 		   OR (triage_state = 'promoted_h8c' AND (h8c_synced_at = 0 OR h8c_last_error <> '' OR updated_at_ms > h8c_synced_at))
-		ORDER BY updated_at_ms DESC, rev DESC`)
+		ORDER BY rev ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -175,28 +175,16 @@ func (s *Store) ListAutoPromotableCandidates() ([]Session, error) {
 	return out, rows.Err()
 }
 
-// ShouldAutoPromote decides whether an incoming session should be pushed directly to h8c.
-// Hard blocks: skip/ignore, inject_mode off, non-auto archive_only, or local_only/skipped/purged_410.
-// Both {compile, auto} and {archive_only, auto} promote directly to h8c.
-// Already-promoted sessions continue syncing even when inject_mode is manual (unless hard-blocked).
+// ShouldAutoPromote decides whether a captured session should be pushed directly to local h8c.
+// Raw transcript archiving into h8c is decoupled from browser capsule inject_mode and account discovery;
+// only explicit skip/ignore policies and per-session local_only/skipped/purged_410 tombstones block push.
 func ShouldAutoPromote(route Account, existingState string) bool {
 	if route.CompilePolicy == "skip" || route.CompilePolicy == "ignore" {
-		return false
-	}
-	if route.InjectMode == "off" {
-		return false
-	}
-	if route.CompilePolicy == "archive_only" && route.InjectMode != "auto" {
 		return false
 	}
 	switch existingState {
 	case TriagePurged410, TriageLocalOnly, TriageSkipped:
 		return false
-	case TriagePromoted:
-		return true
 	}
-	if route.InjectMode == "manual" || route.Discovered {
-		return false
-	}
-	return route.CompilePolicy == "compile" || route.CompilePolicy == "archive_only"
+	return true
 }
