@@ -335,7 +335,7 @@ func TestTransientH8COutageBackfillsStrandedSessionsOnPullAndSync(t *testing.T) 
 	}
 	mu.Unlock()
 
-	// Recover h8c and trigger POST /api/v1/sync/pull -> BOTH stranded sessions must be delivered!
+	// Recover h8c and trigger POST /api/v1/sync/pull -> returns promptly while background sweep backfills BOTH stranded sessions.
 	failOutage.Store(false)
 	resPull, bodyPull := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/sync/pull", tok, baseURL, "", map[string]string{})
 	if resPull.StatusCode != http.StatusOK {
@@ -343,6 +343,16 @@ func TestTransientH8COutageBackfillsStrandedSessionsOnPullAndSync(t *testing.T) 
 	}
 	k1 := h8c.FormatWebchatKey("chatgpt", "c_outage_1")
 	k2 := h8c.FormatWebchatKey("chatgpt", "c_outage_2")
+	waitUntil := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntil) {
+		mu.Lock()
+		n1, n2 := pushed[k1], pushed[k2]
+		mu.Unlock()
+		if n1 == 1 && n2 == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	mu.Lock()
 	got1, got2 := pushed[k1], pushed[k2]
 	mu.Unlock()

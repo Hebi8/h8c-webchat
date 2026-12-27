@@ -1,11 +1,9 @@
 package daemon
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/Hebi8/h8c-webchat/internal/store"
 )
@@ -119,10 +117,6 @@ func (s *Server) handleTriggerPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivered := s.TriggerExtensionPull(req.Provider)
-	if s.h8c != nil {
-		sweepCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		_, _ = s.SweepAutoPromotableSessions(sweepCtx)
-		cancel()
-	}
+	s.runBackgroundSweep()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "delivered": delivered})
 }
