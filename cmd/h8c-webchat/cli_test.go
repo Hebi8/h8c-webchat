@@ -160,8 +160,23 @@ func TestCLIStatusPairPullAndForeignPortGuard(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &live); err != nil {
 		t.Fatalf("decode live status: %v (%s)", err, buf.String())
 	}
-	if !live.OK || !live.DaemonRunning || live.Service != "h8c-webchat" || len(live.Installs) != 1 || !live.Installs[0].Online {
+	if !live.OK || !live.DaemonRunning || live.Service != "h8c-webchat" || len(live.Installs) != 1 || !live.Installs[0].Online || live.ExtensionWSClients != 1 {
 		t.Fatalf("unexpected live status: %+v", live)
+	}
+
+	var revealedPath string
+	origRevealer := extRevealer
+	extRevealer = func(_ context.Context, p string) error {
+		revealedPath = p
+		return nil
+	}
+	t.Cleanup(func() { extRevealer = origRevealer })
+	buf.Reset()
+	if err := run(t.Context(), []string{"pair", "--reveal-ext", "--json"}, &buf); err != nil {
+		t.Fatalf("pair --reveal-ext: %v", err)
+	}
+	if revealedPath == "" || !strings.Contains(buf.String(), `"reveal_ext"`) {
+		t.Fatalf("unexpected reveal-ext output: path=%q out=%s", revealedPath, buf.String())
 	}
 
 	// Live pair opens browser unless --no-open is passed, and returns contract JSON.

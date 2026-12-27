@@ -29,7 +29,15 @@ import (
 var (
 	browserDiscoverFn = browsers.Discover
 	browserOpener     = defaultOpenBrowserURL
+	extRevealer       = defaultRevealPath
 )
+
+func defaultRevealPath(ctx context.Context, target string) error {
+	if runtime.GOOS == "darwin" {
+		return exec.CommandContext(ctx, "open", "-R", target).Run()
+	}
+	return nil
+}
 
 func defaultOpenBrowserURL(ctx context.Context, appPath, targetURL string) error {
 	if runtime.GOOS == "darwin" {
@@ -156,6 +164,7 @@ type statusReport struct {
 	Listen              string                      `json:"listen"`
 	DaemonRunning       bool                        `json:"daemon_running"`
 	H8COnline           bool                        `json:"h8c_online"`
+	ExtensionWSClients  int                         `json:"extension_ws_clients"`
 	ManagedExtensionDir string                      `json:"managed_extension_dir"`
 	Browsers            []browsers.Browser          `json:"browsers"`
 	Installs            []daemon.BrowserInstallView `json:"installs"`
@@ -268,6 +277,12 @@ func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 		}
 	}
 
+	for _, inst := range report.Installs {
+		if inst.Online {
+			report.ExtensionWSClients++
+		}
+	}
+
 	if *asJSON {
 		return writeJSON(stdout, report)
 	}
@@ -288,6 +303,7 @@ func cmdPair(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	listen := fs.String("listen", "", "loopback daemon address (default 127.0.0.1:17890)")
 	addr := fs.String("addr", "", "alias for --listen")
 	browserID := fs.String("browser", "", "target browser id (e.g. chrome, safari, arc)")
+	revealExt := fs.Bool("reveal-ext", false, "extract and reveal managed extension directory")
 	noOpen := fs.Bool("no-open", false, "do not launch browser automatically")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -300,6 +316,23 @@ func cmdPair(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 	if err := syncExtensionDirs(paths); err != nil {
 		return fmt.Errorf("sync managed extension dir: %w", err)
+	}
+	if *revealExt {
+		extDir := paths.ManagedExtensionDir()
+		if !*noOpen {
+			if err := extRevealer(ctx, extDir); err != nil {
+				return fmt.Errorf("reveal managed extension dir: %w", err)
+			}
+		}
+		if *asJSON {
+			return writeJSON(stdout, map[string]any{
+				"ok":                    true,
+				"action":                "reveal_ext",
+				"managed_extension_dir": extDir,
+			})
+		}
+		fmt.Fprintf(stdout, "Extension dir: %s\n", extDir)
+		return nil
 	}
 
 	_, running, probeErr := probeDaemonHealth(ctx, cleanAddr)
