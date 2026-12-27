@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "H8C WebChat Bridge",
+  "version": "0.1.0",
+  "description": "Zero-window WebChat capture for H8C (Gemini, ChatGPT, Claude) with optional Spine opening capsule.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmaT/XgZ+RpxzrYgG6g5iemb8UGthns8p5YKBv6/QRl3jhGTjeNMvgW9+KasUDWhX/uLKt5zemxJiM3aXW8s3MQ7bl71xFxHs1m8dEisIPOmOzmHibx4qiSANbVBOEo1pvjwoqgyR520fuRsad6MJrEqtBBgpPQ/i90SuCRznhtjtJZQkCoW/852drZBaqVzupmnvciFCqh8zpBB9FIt264C19/ksDarv4V3KlhRsxcSWlvUjSsUnCW8+HB++h9+5EBYUmdSKoMFLv93ZKcWF+Obi+3adJHB6kw4N53cC7ghNqsp4PnKU70WZZVldR9ljsspD85j9FyRnYL+6c38p6QIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "alarms",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*"
+  ],
+  "background": {
+    "service_worker": "background/service_worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "H8C WebChat",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "content/shared.js",
+        "content/bubbles.js",
+        "content/providers.js",
+        "content/capsule.js",
+        "content/content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content/pair_bridge.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

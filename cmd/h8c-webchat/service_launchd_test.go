@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{
+		"H8C_WEBCHAT_CONFIG_DIR", "H8C_WEBCHAT_DATA_DIR", "H8C_WEBCHAT_TOKEN_FILE", "H8C_WEBCHAT_DB_FILE",
+		"SPINE_CLIENT_CONFIG_DIR", "SPINE_CLIENT_DATA_DIR", "SWC_CONFIG_DIR", "SWC_DATA_DIR",
+		"H8S_CONFIG_DIR", "H8S_DATA_DIR", "H8S_CACHE_DIR", "H8C_DATA_DIR", "H8C_SOCKET",
+	} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "custom-xdg-cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "custom-xdg-data"))
+
+	origOS, origHome, origExe, origUID, origRunner := serviceGOOS, serviceHomeDir, serviceExePath, serviceGetuid, launchctlRunner
+	t.Cleanup(func() {
+		serviceGOOS, serviceHomeDir, serviceExePath, serviceGetuid, launchctlRunner = origOS, origHome, origExe, origUID, origRunner
+	})
+
+	serviceGOOS = "darwin"
+	serviceHomeDir = func() (string, error) { return home, nil }
+	serviceExePath = func() (string, error) { return "/Users/alice/.local/bin/h8c-webchat", nil }
+	serviceGetuid = func() int { return 501 }
+
+	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPlist1 := filepath.Join(agentsDir, "com.hebi8.swc.plist")
+	legacyPlist2 := filepath.Join(agentsDir, "io.github.hebi8.swc.plist")
+	_ = os.WriteFile(legacyPlist1, []byte("legacy1"), 0o600)
+	_ = os.WriteFile(legacyPlist2, []byte("legacy2"), 0o600)
+
+	loaded := map[string]bool{
+		"gui/501/com.hebi8.swc":       true,
+		"gui/501/io.github.hebi8.swc": true,
+	}
+	failBootout := false
+	launchctlRunner = func(_ context.Context, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "print":
+			if loaded[args[1]] {
+				return []byte("loaded"), nil
+			}
+			return []byte("not found"), errors.New("not loaded")
+		case "bootout":
+			if failBootout {
+				return []byte("operation not permitted"), errors.New("EPERM")
+			}
+			loaded[args[1]] = false
+			return []byte("ok"), nil
+		case "bootstrap":
+			loaded["gui/501/"+launchAgentLabel] = true
+			return []byte("ok"), nil
+		default:
+			return []byte("ok"), nil
+		}
+	}
+
+	// 1. Install writes io.github.hebi8.h8c-webchat.plist and removes legacy swc plists.
+	var buf bytes.Buffer
+	if err := run(t.Context(), []string{"service", "install", "--listen", "127.0.0.1:17890", "--json"}, &buf); err != nil {
+		t.Fatalf("service install: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil || out["label"] != launchAgentLabel || out["installed"] != true {
+		t.Fatalf("unexpected install output: %s", buf.String())
+	}
+	for _, leg := range []string{legacyPlist1, legacyPlist2} {
+		if _, err := os.Stat(leg); !os.IsNotExist(err) {
+			t.Fatalf("legacy plist %s should be removed on install", leg)
+		}
+	}
+
+	plistPath := filepath.Join(agentsDir, launchAgentLabel+".plist")
+	rawPlist, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	plistText := string(rawPlist)
+	for _, want := range []string{
+		"<string>io.github.hebi8.h8c-webchat</string>",
+		"<string>/Users/alice/.local/bin/h8c-webchat</string>",
+		"<string>daemon</string>",
+		"<string>--listen</string>",
+		"<string>127.0.0.1:17890</string>",
+		"H8C_WEBCHAT_CONFIG_DIR",
+		"H8C_SOCKET",
+	} {
+		if !strings.Contains(plistText, want) {
+			t.Fatalf("plist omitted %q:\n%s", want, plistText)
+		}
+	}
+
+	// 2. Stop unloads without removing plist; status reports installed=true, loaded=false.
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "stop", "--json"}, &buf); err != nil {
+		t.Fatalf("service stop: %v", err)
+	}
+	if _, err := os.Stat(plistPath); err != nil {
+		t.Fatalf("stop must keep plist on disk: %v", err)
+	}
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "status", "--json"}, &buf); err != nil {
+		t.Fatalf("service status after stop: %v", err)
+	}
+	var stStopped map[string]any
+	_ = json.Unmarshal(buf.Bytes(), &stStopped)
+	if stStopped["installed"] != true || stStopped["loaded"] != false {
+		t.Fatalf("expected installed=true loaded=false after stop, got %s", buf.String())
+	}
+
+	// 3. Start reloads plist; status reports installed=true, loaded=true.
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "start", "--json"}, &buf); err != nil {
+		t.Fatalf("service start: %v", err)
+	}
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "status", "--json"}, &buf); err != nil {
+		t.Fatalf("service status after start: %v", err)
+	}
+	var stStarted map[string]any
+	_ = json.Unmarshal(buf.Bytes(), &stStarted)
+	if stStarted["installed"] != true || stStarted["loaded"] != true {
+		t.Fatalf("expected installed=true loaded=true after start, got %s", buf.String())
+	}
+
+	// 4. Uninstall preserves plist on bootout failure, removes plist when bootout succeeds.
+	failBootout = true
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "uninstall", "--json"}, &buf); err == nil {
+		t.Fatal("expected uninstall to fail when bootout fails on a loaded service")
+	}
+	if _, err := os.Stat(plistPath); err != nil {
+		t.Fatalf("plist should be preserved when bootout fails: %v", err)
+	}
+
+	failBootout = false
+	buf.Reset()
+	if err := run(t.Context(), []string{"service", "uninstall", "--json"}, &buf); err != nil {
+		t.Fatalf("service uninstall: %v", err)
+	}
+	if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
+		t.Fatal("plist should be removed after successful uninstall")
+	}
+}

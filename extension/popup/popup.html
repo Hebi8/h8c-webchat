@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>H8C WebChat · 配对与同步</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="../content/shared.js"></script>
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <header><b>H8C WebChat</b><span id="state" role="status">检测中</span></header>
+  <form>
+    <label>本机地址<input id="endpoint" type="url" required spellcheck="false"></label>
+    <label>配对令牌<input id="token" type="password" placeholder="可粘贴令牌或完整配对 JSON" autocomplete="off"></label>
+    <p>运行 <code>h8c-webchat pair</code> 一键配对，或运行 <code>h8c-webchat daemon --print-token</code> 获取令牌。</p>
+    <p>配对后，扩展将在后台零弹窗同步 Gemini（含 Task 与子任务）、ChatGPT、Claude 会话写入本机 H8C，并在安装 Spine 时按策略挂载开局透镜。</p>
+    <button id="save">保存并连接</button>
+  </form>
+  <footer>
+    <div class="actions">
+      <button id="sync" type="button" hidden>立即同步</button>
+      <button id="forget" type="button" hidden>解除配对</button>
+    </div>
+  </footer>
+</body>
+</html>

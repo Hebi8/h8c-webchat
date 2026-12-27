@@ -1,0 +1,118 @@
+package daemon
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+
+	"github.com/Hebi8/h8c-webchat/internal/store"
+)
+
+func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
+	if err := s.syncH8SConfigRoutes(); err != nil {
+		log.Printf("daemon: sync h8s web_accounts on list: %v", err)
+	}
+	list, err := s.store.ListAccounts()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handlePutAccount(w http.ResponseWriter, r *http.Request) {
+	var acct store.Account
+	if err := readJSON(w, r, 64*1024, &acct); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.syncH8SConfigRoutes()
+	resolved, err := s.store.UpsertAccount(acct)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.notifyUI("accounts")
+	if !acct.Discovered {
+		s.notifyUI("sessions")
+		s.runBackgroundSweep()
+	}
+	writeJSON(w, http.StatusOK, resolved)
+}
+
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	provider := strings.TrimSpace(q.Get("provider"))
+	accountKey := strings.TrimSpace(q.Get("account_key"))
+	if err := s.store.DeleteAccount(provider, accountKey); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.notifyUI("accounts")
+	s.notifyUI("sessions")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSyncState(w http.ResponseWriter, _ *http.Request) {
+	cursors, err := s.store.ListCursors()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runningSessions, err := s.store.ListRunningSessions()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runningKeys := make([]string, 0, len(runningSessions))
+	for _, rs := range runningSessions {
+		runningKeys = append(runningKeys, fmt.Sprintf("%s/%s:%s", rs.AccountKey, rs.Provider, rs.ConvID))
+	}
+	pendingChildren, _ := s.store.CountPendingChildren()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cursors":             cursors,
+		"running_keys":        runningKeys,
+		"running_sessions":    runningSessions,
+		"ws_clients":          s.ws.extensionCount(),
+		"pending_subsessions": pendingChildren,
+	})
+}
+
+func (s *Server) handlePutCursor(w http.ResponseWriter, r *http.Request) {
+	if s.isInstallDisabled(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"paused": true,
+		})
+		return
+	}
+	var req struct {
+		store.SyncCursor
+		Reset bool `json:"reset"`
+	}
+	if err := readJSON(w, r, 32*1024, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	persisted, err := s.store.UpsertCursorWithReset(req.SyncCursor, req.Reset)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.notifyUI("sync")
+	writeJSON(w, http.StatusOK, persisted)
+}
+
+func (s *Server) handleTriggerPull(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider string `json:"provider"`
+	}
+	if err := readOptionalJSON(w, r, 16*1024, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	delivered := s.TriggerExtensionPull(req.Provider)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "delivered": delivered})
+}

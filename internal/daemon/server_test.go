@@ -1,0 +1,462 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Hebi8/h8c-webchat/internal/config"
+	"github.com/Hebi8/h8c-webchat/internal/store"
+	"github.com/Hebi8/h8c-webchat/internal/transcript"
+)
+
+func doJSON(t *testing.T, client *http.Client, method, url, bearer, origin, hostOverride string, body any) (*http.Response, []byte) {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if hostOverride != "" {
+		req.Host = hostOverride
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, out
+}
+
+func makeIsolatedPaths(t *testing.T, home string, extra map[string]string) config.Paths {
+	t.Helper()
+	env := map[string]string{
+		"H8C_WEBCHAT_CONFIG_DIR": filepath.Join(home, "cfg"),
+		"H8C_WEBCHAT_DATA_DIR":   filepath.Join(home, "data"),
+		"H8S_CONFIG_DIR":         filepath.Join(home, "h8s-cfg"),
+		"H8S_DATA_DIR":           filepath.Join(home, "h8s-data"),
+		"H8S_CACHE_DIR":          filepath.Join(home, "h8s-cache"),
+		"H8C_SOCKET":             filepath.Join(home, "missing.sock"),
+	}
+	for k, v := range extra {
+		env[k] = v
+	}
+	return config.ResolveWithOS(func(k string) string { return env[k] }, home, runtime.GOOS)
+}
+
+func TestLoopbackSecurityHealthAuthWSAndSessions(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	for _, bad := range []string{"0.0.0.0:17890", "[::]:17890", "[::1]:17890", "192.168.1.2:17890", "127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:65536"} {
+		if _, err := VerifyLoopbackListen(bad); err == nil {
+			t.Fatalf("expected invalid listen address %q to be rejected", bad)
+		}
+	}
+	if _, err := VerifyLoopbackListen("127.0.0.1:0"); err != nil {
+		t.Fatalf("expected 127.0.0.1:0 loopback to pass: %v", err)
+	}
+
+	home := t.TempDir()
+	paths := makeIsolatedPaths(t, home, nil)
+	pairingToken, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	srv1, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Paths:        paths,
+		Store:        db,
+		PairingToken: pairingToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base1, errCh1, err := srv1.Start(ctx1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Health endpoint allows empty Origin, returns service/version/h8c_online, rejects DNS rebinding.
+	resHealth, rawHealth := doJSON(t, client, "GET", base1+"/api/v1/health", "", "", "", nil)
+	if resHealth.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/health status=%d body=%s", resHealth.StatusCode, rawHealth)
+	}
+	var health struct {
+		OK        bool   `json:"ok"`
+		Service   string `json:"service"`
+		Version   string `json:"version"`
+		H8COnline bool   `json:"h8c_online"`
+	}
+	if err := json.Unmarshal(rawHealth, &health); err != nil || !health.OK || health.Service != "h8c-webchat" || health.Version == "" || health.H8COnline {
+		t.Fatalf("unexpected health payload: %s (err=%v)", rawHealth, err)
+	}
+
+	resEvilOrigin, _ := doJSON(t, client, "GET", base1+"/api/v1/accounts", pairingToken, "https://evil.example", "", nil)
+	if resEvilOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on evil Origin, got %d", resEvilOrigin.StatusCode)
+	}
+	resRebind, _ := doJSON(t, client, "GET", base1+"/api/v1/health", "", "", "rebind.attacker.example:17890", nil)
+	if resRebind.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on DNS rebinding Host, got %d", resRebind.StatusCode)
+	}
+	resExt, _ := doJSON(t, client, "GET", base1+"/api/v1/accounts", pairingToken, "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "", nil)
+	if resExt.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on chrome-extension Origin, got %d", resExt.StatusCode)
+	}
+	resBadExt, _ := doJSON(t, client, "GET", base1+"/api/v1/accounts", pairingToken, "chrome-extension://evil:8080", "", nil)
+	if resBadExt.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on malformed extension Origin with port, got %d", resBadExt.StatusCode)
+	}
+
+	// 2. Nonce -> persistent session token survives daemon restart.
+	resNonce, rawNonce := doJSON(t, client, "POST", base1+"/api/v1/auth/nonce", pairingToken, "", "", nil)
+	if resNonce.StatusCode != http.StatusOK {
+		t.Fatalf("nonce status=%d body=%s", resNonce.StatusCode, rawNonce)
+	}
+	var nonceResp struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.Unmarshal(rawNonce, &nonceResp)
+
+	resEx, rawEx := doJSON(t, client, "POST", base1+"/api/v1/auth/exchange", "", base1, "", map[string]string{"nonce": nonceResp.Nonce})
+	if resEx.StatusCode != http.StatusOK {
+		t.Fatalf("exchange status=%d body=%s", resEx.StatusCode, rawEx)
+	}
+	var exResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	_ = json.Unmarshal(rawEx, &exResp)
+	if !strings.HasPrefix(exResp.SessionToken, "swcs_") {
+		t.Fatalf("unexpected session token: %q", exResp.SessionToken)
+	}
+	resReplay, _ := doJSON(t, client, "POST", base1+"/api/v1/auth/exchange", "", base1, "", map[string]string{"nonce": nonceResp.Nonce})
+	if resReplay.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed nonce, got %d", resReplay.StatusCode)
+	}
+
+	cancel1()
+	<-errCh1
+	_ = db.Close()
+
+	db2, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	srv2, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Paths:        paths,
+		Store:        db2,
+		PairingToken: pairingToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base2, errCh2, err := srv2.Start(ctx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resAfterRestart, _ := doJSON(t, client, "GET", base2+"/api/v1/accounts", exResp.SessionToken, base2, "", nil)
+	if resAfterRestart.StatusCode != http.StatusOK {
+		t.Fatalf("persistent session_token failed after daemon restart: status=%d", resAfterRestart.StatusCode)
+	}
+
+	// 3. WebSocket: extension client, heartbeat, pull, logout revocation, and expiry.
+	wsURL := strings.Replace(base2, "http://", "ws://", 1) + "/api/v1/ws"
+	wsConn, _, err := websocket.Dial(ctx2, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"chrome-extension://abcdefghijklmnopabcdefghijklmnop"}},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer wsConn.CloseNow()
+
+	authPayload, _ := json.Marshal(map[string]string{"type": "auth", "token": pairingToken})
+	if err := wsConn.Write(ctx2, websocket.MessageText, authPayload); err != nil {
+		t.Fatal(err)
+	}
+	if _, readyMsg, err := wsConn.Read(ctx2); err != nil || !bytes.Contains(readyMsg, []byte(`"ready"`)) {
+		t.Fatalf("expected ready frame, got %s (err=%v)", readyMsg, err)
+	}
+	hbPayload, _ := json.Marshal(map[string]string{"type": "heartbeat"})
+	_ = wsConn.Write(ctx2, websocket.MessageText, hbPayload)
+	if _, pongMsg, err := wsConn.Read(ctx2); err != nil || !bytes.Contains(pongMsg, []byte(`"pong"`)) {
+		t.Fatalf("expected pong frame, got %s (err=%v)", pongMsg, err)
+	}
+	resPull, rawPull := doJSON(t, client, "POST", base2+"/api/v1/sync/pull", exResp.SessionToken, base2, "", map[string]string{"provider": "gemini"})
+	if resPull.StatusCode != http.StatusOK || !bytes.Contains(rawPull, []byte(`"delivered":1`)) {
+		t.Fatalf("sync/pull status=%d body=%s", resPull.StatusCode, rawPull)
+	}
+	if _, pullMsg, err := wsConn.Read(ctx2); err != nil || !bytes.Contains(pullMsg, []byte(`"pull"`)) || !bytes.Contains(pullMsg, []byte(`"gemini"`)) {
+		t.Fatalf("expected pull frame, got %s (err=%v)", pullMsg, err)
+	}
+
+	// 4. Session upsert + 2-hop subsession tree + cursor upsert.
+	resCur, rawCur := doJSON(t, client, "PUT", base2+"/api/v1/sync/cursors", pairingToken, "", "", store.SyncCursor{
+		Provider:    "gemini",
+		AccountKey:  "gemini:acct1",
+		Stream:      "history:u0",
+		Status:      "idle",
+		WatermarkMs: 500,
+	})
+	var savedCur store.SyncCursor
+	_ = json.Unmarshal(rawCur, &savedCur)
+	if resCur.StatusCode != http.StatusOK || savedCur.UpdatedAtMs <= 0 || savedCur.WatermarkMs != 500 {
+		t.Fatalf("expected persisted cursor, got %d %s", resCur.StatusCode, rawCur)
+	}
+
+	rootConv := transcript.Conversation{
+		Provider:    "gemini",
+		ConvID:      "c_f00d0001aaaa2222",
+		AccountKey:  "gemini:acct1",
+		Kind:        "task",
+		Status:      "running",
+		Title:       "Root Task",
+		UpdatedAtMs: 1766000100000,
+		Messages:    []transcript.Message{{TurnKey: "t1:u", Role: "user", Text: "Audit"}},
+		ChildIDs:    []string{"c_1111222233334444"},
+	}
+	if resPost, _ := doJSON(t, client, "POST", base2+"/api/v1/sessions", pairingToken, "", "", rootConv); resPost.StatusCode != http.StatusOK {
+		t.Fatalf("POST root session=%d", resPost.StatusCode)
+	}
+	subConv := transcript.Conversation{
+		Provider:        "gemini",
+		ConvID:          "c_1111222233334444",
+		AccountKey:      "gemini:acct1",
+		ParentKey:       "gemini:c_f00d0001aaaa2222",
+		ParentConfirmed: true,
+		Kind:            "subagent",
+		Status:          "completed",
+		Title:           "Audit Subagent",
+		UpdatedAtMs:     1766000105000,
+		Messages:        []transcript.Message{{TurnKey: "s1:a", Role: "assistant", Text: "Checked", Thinking: "Deep check"}},
+	}
+	doJSON(t, client, "POST", base2+"/api/v1/sessions", pairingToken, "", "", subConv)
+	doJSON(t, client, "PUT", base2+"/api/v1/subsessions/state", pairingToken, "", "", map[string]string{
+		"provider": "gemini",
+		"child_id": "c_1111222233334444",
+		"state":    "done",
+	})
+	_, rawTree := doJSON(t, client, "GET", base2+"/api/v1/session?key=gemini:c_f00d0001aaaa2222&tree=1", exResp.SessionToken, base2, "", nil)
+	if !bytes.Contains(rawTree, []byte("c_1111222233334444")) || !bytes.Contains(rawTree, []byte("Deep check")) {
+		t.Fatalf("expected nested subagent tree, got %s", rawTree)
+	}
+
+	// 5. Logout revokes session token cleanly.
+	if resLogout, _ := doJSON(t, client, "POST", base2+"/api/v1/auth/logout", exResp.SessionToken, base2, "", nil); resLogout.StatusCode != http.StatusOK {
+		t.Fatalf("logout status=%d", resLogout.StatusCode)
+	}
+	if resAfterLogout, _ := doJSON(t, client, "GET", base2+"/api/v1/accounts", exResp.SessionToken, base2, "", nil); resAfterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", resAfterLogout.StatusCode)
+	}
+
+	cancel2()
+	<-errCh2
+	if srv2.ConnectedWSClients() != 0 {
+		t.Fatalf("expected 0 WS clients after server shutdown, got %d", srv2.ConnectedWSClients())
+	}
+}
+
+func TestSpineOpenGracefulFallbackAndOptionalH8SHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake h8s test runs on unix")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	paths := makeIsolatedPaths(t, home, nil)
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Write optional ~/.config/hebi8-spine/config.json with web_accounts route overrides.
+	if err := os.MkdirAll(paths.H8SConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{
+		"web_accounts": [
+			{"provider":"gemini","account_key":"gemini:work1","scope":"repo:Hebi8/h8c-webchat","domain":"work","inject_mode":"auto","compile_policy":"compile"},
+			{"provider":"gemini","account_key":"gemini:off1","scope":"workspace:general","domain":"life","inject_mode":"off","compile_policy":"archive_only"}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Paths:        paths,
+		Store:        db,
+		PairingToken: tok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. When h8s is NOT installed, GET /api/v1/spine/open gracefully returns empty XML with HTTP 200.
+	resMissing, rawMissing := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:work1", tok, "", "", nil)
+	if resMissing.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 when h8s missing, got %d %s", resMissing.StatusCode, rawMissing)
+	}
+	var missingOut struct {
+		XML        string         `json:"xml"`
+		Characters int            `json:"characters"`
+		Sections   map[string]int `json:"sections"`
+		Account    store.Account  `json:"account"`
+	}
+	if err := json.Unmarshal(rawMissing, &missingOut); err != nil {
+		t.Fatalf("decode missingOut: %v (%s)", err, rawMissing)
+	}
+	if missingOut.XML != "" || missingOut.Characters != 0 || missingOut.Account.Scope != "repo:Hebi8/h8c-webchat" || missingOut.Account.Domain != "work" {
+		t.Fatalf("unexpected fallback open payload: %+v", missingOut)
+	}
+
+	// 2. When h8s IS installed, GET /api/v1/spine/open invokes h8s open and respects inject_mode=off vs preview=1.
+	fakeH8S := filepath.Join(t.TempDir(), "h8s")
+	script := `#!/bin/sh
+echo '{"xml":"<spine_context scope=\"repo:Hebi8/h8c-webchat\">hello</spine_context>","sections":{"trunk_included":1}}'
+`
+	if err := os.WriteFile(fakeH8S, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.paths.H8SBin = fakeH8S
+
+	resOff, rawOff := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:off1", tok, "", "", nil)
+	if resOff.StatusCode != http.StatusOK || !bytes.Contains(rawOff, []byte(`"xml":""`)) {
+		t.Fatalf("expected empty xml when inject_mode=off, got %d %s", resOff.StatusCode, rawOff)
+	}
+
+	resWork, rawWork := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:work1", tok, "", "", nil)
+	if resWork.StatusCode != http.StatusOK || !bytes.Contains(rawWork, []byte("<spine_context")) {
+		t.Fatalf("expected <spine_context> when h8s installed, got %d %s", resWork.StatusCode, rawWork)
+	}
+
+	resPreview, rawPreview := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:off1&preview=1", tok, "", "", nil)
+	if resPreview.StatusCode != http.StatusOK || !bytes.Contains(rawPreview, []byte("<spine_context")) {
+		t.Fatalf("expected <spine_context> on preview=1 even when inject_mode=off, got %d %s", resPreview.StatusCode, rawPreview)
+	}
+
+	// 3. GET /api/v1/spine/view returns 200 OK for popup compatibility.
+	resView, rawView := doJSON(t, client, "GET", base+"/api/v1/spine/view", tok, "", "", nil)
+	if resView.StatusCode != http.StatusOK || !bytes.Contains(rawView, []byte(`"service":"h8c-webchat"`)) {
+		t.Fatalf("unexpected /api/v1/spine/view: %d %s", resView.StatusCode, rawView)
+	}
+}
+
+func TestWSTokenExpiryConcurrentDisconnectRace(t *testing.T) {
+	home := t.TempDir()
+	paths := makeIsolatedPaths(t, home, nil)
+	pairingToken, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Paths:        paths,
+		Store:        db,
+		PairingToken: pairingToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	wsURL := strings.Replace(base, "http://", "ws://", 1) + "/api/v1/ws"
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, terr := db.CreateSessionToken(25 * time.Millisecond)
+			if terr != nil {
+				return
+			}
+			conn, _, derr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{"Origin": []string{base}},
+			})
+			if derr != nil {
+				return
+			}
+			auth, _ := json.Marshal(map[string]string{"type": "auth", "token": tok, "client": "workbench"})
+			_ = conn.Write(ctx, websocket.MessageText, auth)
+			_, _, _ = conn.Read(ctx)
+			time.Sleep(24 * time.Millisecond)
+			_ = conn.CloseNow()
+		}()
+	}
+	wg.Wait()
+}
