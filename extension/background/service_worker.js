@@ -215,7 +215,7 @@ if (extAPI.alarms) {
       const { pair } = await storage.get("pair");
       if (pair?.token) {
         pairingTracker.syncPair(pair);
-        triggerPull().catch(logWarn);
+        if (pairingTracker.isEnabled()) triggerPull().catch(logWarn);
         if (!wsClient.isConnectedOrConnecting()) wsClient.reconnect().catch(logWarn);
       }
     }

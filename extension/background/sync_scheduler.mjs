@@ -1,11 +1,11 @@
 import { createGeminiSource } from "./fetchers/gemini.mjs";
 import { createChatGPTSource } from "./fetchers/chatgpt.mjs";
 import { createClaudeSources } from "./fetchers/claude.mjs";
-import { SITE_BLOCKING_ERRORS, cooldownDurationMs, createLimiterGroup, createSiteLimiter, siteRequest } from "./limiter.mjs";
+import { SITE_BLOCKING_ERRORS, cooldownDurationMs, createLimiterGroup, createSiteLimiter } from "./limiter.mjs";
 import { backfillSubsessions, collectAccountRunningConvIDs, verifiedRead } from "./subsessions.mjs";
 import { createMemoryWatermarkTracker, watermarkKey } from "./watermark.mjs";
 
-export { backfillSubsessions, createLimiterGroup, createMemoryWatermarkTracker, createSiteLimiter, siteRequest };
+export { createLimiterGroup, createMemoryWatermarkTracker, createSiteLimiter };
 
 const defaultLimiters = createLimiterGroup();
 const defaultWatermarkTracker = createMemoryWatermarkTracker();
@@ -68,12 +68,12 @@ export async function syncSingleStream({
 
   let safeWatermarkMs = 0;
   let wmKey = "";
+  let prevNotFound = {};
+  const nextNotFound = {};
+  const uploadedIDs = new Set();
   const seenByTs = new Map();
-  const commitWatermark = async (wm) => {
-    if (wmKey && wm > 0) {
-      await watermarkTracker.set(wmKey, { ms: wm, ids: seenByTs.get(wm) || new Set() });
-    }
-  };
+  const commitWatermark = (wm, nf = nextNotFound) =>
+    wmKey ? watermarkTracker.set(wmKey, { ms: wm, ids: seenByTs.get(wm) || new Set(), notFound: nf }) : undefined;
 
   const isPausedAbort = (err) =>
     err?.message === "install_paused" || signal?.reason?.message === "install_paused";
@@ -98,6 +98,7 @@ export async function syncSingleStream({
     const sinceMs = existingCursor?.watermark_ms || 0;
     wmKey = watermarkKey(provider, accountInfo.account_key, stream, pairScope);
     const prevTracked = watermarkTracker.get(wmKey);
+    prevNotFound = prevTracked?.notFound || {};
     const knownAtSince = sinceMs > 0 && prevTracked?.ms === sinceMs ? prevTracked.ids : new Set();
     if (sinceMs > 0 && knownAtSince.size > 0) seenByTs.set(sinceMs, new Set(knownAtSince));
 
@@ -105,6 +106,18 @@ export async function syncSingleStream({
     let maxCompletedMs = sinceMs;
     let oldestSkippedMs = Infinity;
     let skippedNotFound = 0;
+    const recordWatermarkProgress = (ts, id) => {
+      if (ts > 0) {
+        let bucket = seenByTs.get(ts);
+        if (!bucket) { bucket = new Set(); seenByTs.set(ts, bucket); }
+        bucket.add(id);
+      }
+      if (ts > maxCompletedMs) maxCompletedMs = ts;
+      safeWatermarkMs =
+        oldestSkippedMs === Infinity
+          ? maxCompletedMs
+          : Math.max(sinceMs, Math.min(maxCompletedMs, oldestSkippedMs - 1));
+    };
 
     const syncingCursorRes = await saveCursor("syncing", sinceMs);
     if (syncingCursorRes?.paused) throw new Error("install_paused");
@@ -115,13 +128,14 @@ export async function syncSingleStream({
     listedItems.sort((a, b) => (a.updated_at_ms || 0) - (b.updated_at_ms || 0));
 
     const seenConvIDs = new Set();
+    let nfEntries = 0;
     for (const meta of listedItems) {
       if (signal?.aborted) throw isPausedAbort(null) ? new Error("install_paused") : new Error("pairing_changed");
       seenConvIDs.add(meta.conv_id);
+      const ts = meta.updated_at_ms || 0;
       const wasRunning = accountRunningIDs.has(meta.conv_id) || meta.status === "running";
-      if (!wasRunning && sinceMs > 0 && meta.updated_at_ms > 0) {
-        if (meta.updated_at_ms < sinceMs) continue;
-        if (meta.updated_at_ms === sinceMs && knownAtSince.has(meta.conv_id)) continue;
+      if (!wasRunning && sinceMs > 0 && ts > 0) {
+        if (ts < sinceMs || (ts === sinceMs && knownAtSince.has(meta.conv_id))) continue;
       }
 
       let chat;
@@ -129,9 +143,17 @@ export async function syncSingleStream({
         chat = await verifiedRead(source, meta);
       } catch (err) {
         if (err.message === "not_found") {
-          skippedNotFound++;
-          if (meta.updated_at_ms > 0 && meta.updated_at_ms >= sinceMs) {
-            oldestSkippedMs = Math.min(oldestSkippedMs, meta.updated_at_ms);
+          const exactKey = `${meta.conv_id}@${ts}`;
+          const bucketKey = `*@${ts}`;
+          const nfKey = exactKey in nextNotFound || nfEntries < 48 ? exactKey : bucketKey;
+          if (!(nfKey in nextNotFound)) nfEntries++;
+          const tries = Math.max(prevNotFound[exactKey] || 0, prevNotFound[bucketKey] || 0) + 1;
+          nextNotFound[nfKey] = tries;
+          if (tries < 3) {
+            skippedNotFound++;
+            if (ts > 0 && ts >= sinceMs) oldestSkippedMs = Math.min(oldestSkippedMs, ts);
+          } else {
+            recordWatermarkProgress(ts, meta.conv_id);
           }
           continue;
         }
@@ -140,16 +162,11 @@ export async function syncSingleStream({
 
       const upsertRes = await daemonCall("sessions", "POST", { ...chat, provider, account_key: accountInfo.account_key });
       if (upsertRes?.paused) throw new Error("install_paused");
-      if (meta.updated_at_ms > 0) {
-        let bucket = seenByTs.get(meta.updated_at_ms);
-        if (!bucket) { bucket = new Set(); seenByTs.set(meta.updated_at_ms, bucket); }
-        bucket.add(meta.conv_id);
-      }
-      if (meta.updated_at_ms > maxCompletedMs) maxCompletedMs = meta.updated_at_ms;
-      safeWatermarkMs =
-        oldestSkippedMs === Infinity
-          ? maxCompletedMs
-          : Math.max(sinceMs, Math.min(maxCompletedMs, oldestSkippedMs - 1));
+      uploadedIDs.add(meta.conv_id);
+      recordWatermarkProgress(ts, meta.conv_id);
+    }
+    for (const k of Object.keys(nextNotFound)) {
+      if (Number(k.slice(k.lastIndexOf("@") + 1)) < safeWatermarkMs) delete nextNotFound[k];
     }
 
     for (const convID of accountRunningIDs) {
@@ -159,6 +176,7 @@ export async function syncSingleStream({
         const refreshed = await verifiedRead(source, { conv_id: convID, kind: provider === "gemini" ? "task" : "chat" });
         const refreshRes = await daemonCall("sessions", "POST", { ...refreshed, provider, account_key: accountInfo.account_key });
         if (refreshRes?.paused) throw new Error("install_paused");
+        uploadedIDs.add(convID);
       } catch (err) {
         if (err.message === "not_found") continue;
         throw err;
@@ -178,7 +196,12 @@ export async function syncSingleStream({
 
     const status = KNOWN_ERRORS.has(err.message) ? err.message : "sync_error";
     const baseWatermark = Math.max(findCursor()?.watermark_ms || 0, safeWatermarkMs);
-    await commitWatermark(baseWatermark);
+    const mergedNF = {};
+    for (const [k, v] of Object.entries({ ...prevNotFound, ...nextNotFound })) {
+      const convID = k.slice(0, k.lastIndexOf("@"));
+      if (!uploadedIDs.has(convID)) mergedNF[k] = v;
+    }
+    await commitWatermark(baseWatermark, mergedNF);
     if (status === "account_changed") {
       await saveCursor("idle", baseWatermark, 0, "account_changed");
       return;

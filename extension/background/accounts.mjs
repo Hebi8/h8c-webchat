@@ -29,7 +29,7 @@ export function aliasStorageKey(accountKey) {
   return `alias:${accountKey}`;
 }
 
-function isPlaceholderKey(provider, accountKey) {
+export function isPlaceholderKey(provider, accountKey) {
   return accountKey === `${provider}:default` || /^gemini:u\d+$/.test(accountKey);
 }
 

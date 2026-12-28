@@ -128,7 +128,7 @@ export function parseChatGPTConversation(raw) {
       if (existingCall) {
         existingCall.output = bodyText;
         existingCall.error = m.status === "failed";
-      } else if (!targetID && pendingAssistant?.calls.length === 1) {
+      } else if (pendingAssistant?.calls.length === 1 && pendingAssistant.calls[0].output === undefined) {
         pendingAssistant.calls[0].output = bodyText;
         pendingAssistant.calls[0].error = m.status === "failed";
       }
@@ -182,7 +182,7 @@ export function parseChatGPTConversation(raw) {
           if (art) pendingAssistant.artifacts.push(art);
         }
       } else if (bodyText) {
-        pendingAssistant.turn_key = m.id || pendingAssistant.turn_key;
+        if (!pendingAssistant.turn_key && m.id) pendingAssistant.turn_key = m.id;
         pendingAssistant.text = [pendingAssistant.text, bodyText].filter(Boolean).join("\n\n");
       }
     }

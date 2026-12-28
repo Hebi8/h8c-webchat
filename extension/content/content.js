@@ -9,7 +9,6 @@
 
   let signal = null;
   let account = null;
-  let path = "";
   let routeURL = "";
   let override;
   let generation = 0;
@@ -26,7 +25,6 @@
     preview: () => configure("route", { force: true }, true),
     change: (mode, scope) => configure("change", { mode, scope, key: account?.route?.account_key }, true),
     alias: (label) => configure("alias", { label }, true),
-    inspect: () => send("inspect").catch((err) => capsule.status(err.message)),
     toggle: (nextArmed) => {
       override = nextArmed;
       updateRound();
@@ -305,9 +303,8 @@
       (next.raw && signal.raw !== next.raw);
 
     if (navigated) {
-      path = location.pathname;
       routeURL = currentRoute();
-      sent = Boolean(Spine.conversation(provider, path));
+      sent = Boolean(Spine.conversation(provider, location.pathname));
       override = undefined;
       lastInjected = null;
       capsule.close();

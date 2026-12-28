@@ -383,11 +383,19 @@ export function parseGeminiDetail(meta, newestFirstTurns) {
       kind = "task";
     }
 
+    const boxes = Array.isArray(turn[3]?.[4]) ? turn[3][4].map((e) => e?.[12]).filter(Array.isArray) : [];
+    const hasIncomplete = boxes.some((b) => b[13] === false);
+    const hasCompleted = !hasIncomplete && boxes.some((b) => b[13] === true);
+    const candPhase = typeof cand0?.[8]?.[0] === "number" && cand0[8][0] > 0 ? cand0[8][0] : 0;
+    const isTerminalMeta = meta.status === "completed" || meta.status === "failed" || meta.status === "cancelled";
+    const turnPhase = hasIncomplete
+      ? 1
+      : candPhase || (hasCompleted || (!Array.isArray(cand0) && isTerminalMeta) ? 2 : !Array.isArray(cand0) && (calls.length > 0 || prompt || isApproval) ? 1 : 0);
+    if (turnPhase > 0) {
+      latestPhase = turnPhase;
+    }
+
     if (Array.isArray(cand0) || calls.length > 0) {
-      const phase = cand0?.[8]?.[0];
-      if (typeof phase === "number" && phase > 0) {
-        latestPhase = phase;
-      }
       const assistantText = extractCandidateMarkdown(cand0?.[1]);
       const thinkingText = extractCandidateMarkdown(cand0?.[37]);
       const artifacts = extractPositionalCanvas(cand0?.[30]);

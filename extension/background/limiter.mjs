@@ -46,11 +46,17 @@ export async function siteRequest(url, options = {}) {
   return response;
 }
 
+function abortErr(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  if (typeof signal?.reason === "string" && signal.reason) return new Error(signal.reason);
+  return new Error("pairing_changed");
+}
+
 function abortableSleep(sleep, ms, signal) {
   if (!signal) return sleep(ms);
-  if (signal.aborted) return Promise.reject(new Error("pairing_changed"));
+  if (signal.aborted) return Promise.reject(abortErr(signal));
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new Error("pairing_changed"));
+    const onAbort = () => reject(abortErr(signal));
     signal.addEventListener("abort", onAbort, { once: true });
     Promise.resolve(sleep(ms)).then(
       (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
@@ -85,20 +91,20 @@ export function createSiteLimiter(
     },
     request(url, options, signal) {
       const next = chain.then(async () => {
-        if (signal?.aborted) throw new Error("pairing_changed");
+        if (signal?.aborted) throw abortErr(signal);
         if (this.cooldownUntilMs > now()) throw new Error("site_in_cooldown");
         while (timestamps.length > 0 && now() - timestamps[0] >= 60000) timestamps.shift();
         let waitMs = 0;
         if (timestamps.length > 0) waitMs = Math.max(waitMs, timestamps.at(-1) + minSpacingMs - now());
         if (timestamps.length >= maxPerMinute) waitMs = Math.max(waitMs, timestamps[0] + 60000 - now());
         if (waitMs > 0) await abortableSleep(sleep, waitMs, signal);
-        if (signal?.aborted) throw new Error("pairing_changed");
+        if (signal?.aborted) throw abortErr(signal);
         if (this.cooldownUntilMs > now()) throw new Error("site_in_cooldown");
         timestamps.push(now());
         try {
           return await request(url, signal ? { ...options, signal } : options);
         } catch (err) {
-          if (signal?.aborted) throw new Error("pairing_changed");
+          if (signal?.aborted) throw abortErr(signal);
           if (SITE_BLOCKING_ERRORS.has(err?.message)) {
             this.cooldownUntilMs = now() + cooldownDurationMs(provider, err.message);
             this.cooldownReason = err.message;

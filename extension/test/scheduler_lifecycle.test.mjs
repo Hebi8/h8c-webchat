@@ -8,28 +8,7 @@ import {
   syncSingleStream,
 } from "../background/sync_scheduler.mjs";
 import { createWsClient } from "../background/ws_client.mjs";
-
-function createMemoryStorage(initial = {}) {
-  const data = { ...initial };
-  return {
-    data,
-    async get(keys) {
-      if (keys == null) return { ...data };
-      if (typeof keys === "string") {
-        return keys in data ? { [keys]: structuredClone(data[keys]) } : {};
-      }
-      return {};
-    },
-    async set(items) {
-      for (const [k, v] of Object.entries(items)) {
-        data[k] = structuredClone(v);
-      }
-    },
-    async remove(key) {
-      delete data[key];
-    },
-  };
-}
+import { createMemoryStorage } from "./helpers.mjs";
 
 test("watermark tracker skips already-synced === sinceMs item, fetches same-second sibling, refreshes running, and respects 404 clamp", async () => {
   const watermarkTracker = createMemoryWatermarkTracker();
@@ -748,4 +727,112 @@ test("pausing mid-sync aborts in-flight work without advancing cursor or waterma
   assert.deepEqual(ingested, ["c_p1", "c_p2"]);
   assert.equal(savedCursors.at(-1).status, "idle");
   assert.equal(savedCursors.at(-1).watermark_ms, 12000);
+});
+
+test("persistent 404: 3-cycle advance, >64 gaps, initial ms=0 recovery, and versioned timestamps", async () => {
+  const run = async (wm, acct, sinceMs, items, failFn) => {
+    const saved = [];
+    await syncSingleStream({
+      daemonCall: async (p, m, body) => (p === "sync/cursors" && m === "PUT" ? saved.push(body) : {}),
+      provider: "chatgpt",
+      stream: "history",
+      connectSource: async () => ({
+        identity: `${acct}@example.org`,
+        label: acct,
+        list: async () => items,
+        read: async (m) => { if (failFn(m)) throw new Error("not_found"); return { ...m, messages: [] }; },
+      }),
+      identifyAccount: async () => ({ account_key: `chatgpt:${acct}`, label: acct }),
+      cursors: sinceMs > 0 ? [{ provider: "chatgpt", account_key: `chatgpt:${acct}`, stream: "history", watermark_ms: sinceMs, cooldown_until_ms: 0 }] : [],
+      runningKeys: new Set(),
+      limiter: createSiteLimiter("chatgpt", { now: () => 1_766_000_000_000, sleep: async () => {} }),
+      watermarkTracker: wm,
+    });
+    return saved.at(-1);
+  };
+
+  // (1) Standard 3-cycle progression past 404 at 6000.
+  const wm1 = createMemoryWatermarkTracker();
+  const items1 = [{ conv_id: "c_404", updated_at_ms: 6000 }, { conv_id: "c_ok", updated_at_ms: 7000 }];
+  assert.equal((await run(wm1, "u1", 5000, items1, (m) => m.conv_id === "c_404")).watermark_ms, 5999);
+  assert.equal((await run(wm1, "u1", 5999, items1, (m) => m.conv_id === "c_404")).watermark_ms, 5999);
+  const c3 = await run(wm1, "u1", 5999, items1, (m) => m.conv_id === "c_404");
+  assert.equal(c3.watermark_ms, 7000);
+  assert.equal(c3.last_error, "");
+
+  // (2) >64 missing items advance cleanly under bounded 64-key storage (sliding window for distinct ts, 3-cycle bucket for ties).
+  const wm65 = createMemoryWatermarkTracker();
+  const items65 = [...Array.from({ length: 65 }, (_, i) => ({ conv_id: `m_${i}`, updated_at_ms: 1000 + i })), { conv_id: "ok", updated_at_ms: 2000 }];
+  const fail65 = (m) => m.conv_id !== "ok";
+  assert.equal((await run(wm65, "u65", 500, items65, fail65)).watermark_ms, 999);
+  assert.equal((await run(wm65, "u65", 999, items65, fail65)).watermark_ms, 999);
+  assert.equal((await run(wm65, "u65", 999, items65, fail65)).watermark_ms, 1063);
+  assert.equal((await run(wm65, "u65", 1063, items65, fail65)).watermark_ms, 1063);
+  assert.equal((await run(wm65, "u65", 1063, items65, fail65)).watermark_ms, 2000);
+
+  const wmTie = createMemoryWatermarkTracker();
+  const itemsTie = [...Array.from({ length: 65 }, (_, i) => ({ conv_id: `t_${i}`, updated_at_ms: 1000 })), { conv_id: "ok", updated_at_ms: 2000 }];
+  assert.equal((await run(wmTie, "utie", 500, itemsTie, fail65)).watermark_ms, 999);
+  assert.equal((await run(wmTie, "utie", 999, itemsTie, fail65)).watermark_ms, 999);
+  assert.equal((await run(wmTie, "utie", 999, itemsTie, fail65)).watermark_ms, 2000);
+
+  // (3) Initial ms=0 recovery clears stale notFound; updated timestamp (1000 -> 2000) starts at tries=1.
+  const wmInit = createMemoryWatermarkTracker();
+  assert.equal((await run(wmInit, "u0", 0, [{ conv_id: "c_404", updated_at_ms: 1000 }], () => true)).watermark_ms, 0);
+  assert.equal((await run(wmInit, "u0", 0, [{ conv_id: "c_404", updated_at_ms: 1000 }], () => true)).watermark_ms, 0);
+  assert.equal((await run(wmInit, "u0", 0, [{ conv_id: "c_404", updated_at_ms: 2000 }], () => true)).watermark_ms, 0);
+  assert.equal((await run(wmInit, "u0", 0, [{ conv_id: "c_404", updated_at_ms: 1000 }], () => false)).watermark_ms, 1000);
+  assert.equal(wmInit.get("chatgpt|chatgpt:u0|history")?.notFound?.["c_404@1000"], undefined);
+
+  // (4) Running-session refresh recovery clears prior 404 strikes even when a later step fails.
+  const wmRun = createMemoryWatermarkTracker();
+  assert.equal((await run(wmRun, "ur", 0, [{ conv_id: "c_run", updated_at_ms: 1000 }], () => true)).watermark_ms, 0);
+  assert.equal((await run(wmRun, "ur", 0, [{ conv_id: "c_run", updated_at_ms: 1000 }], () => true)).watermark_ms, 0);
+  await syncSingleStream({
+    daemonCall: async (p) => { if (p.startsWith("subsessions/pending")) throw new Error("boom"); return {}; },
+    provider: "gemini",
+    stream: "history:u0",
+    connectSource: async () => ({ identity: "ur@example.org", label: "ur", list: async () => [], read: async (m) => ({ ...m, messages: [] }) }),
+    identifyAccount: async () => ({ account_key: "gemini:ur", label: "ur" }),
+    cursors: [],
+    runningKeys: new Set(["gemini:ur/gemini:c_run"]),
+    limiter: createSiteLimiter("gemini", { now: () => 1_766_000_000_000, sleep: async () => {} }),
+    watermarkTracker: wmRun,
+  });
+  assert.equal(wmRun.get("gemini|gemini:ur|history:u0"), null);
+});
+
+test("limiter preserves install_paused abort reason and paused route skips PUT accounts", async () => {
+  const ac = new AbortController();
+  ac.abort(new Error("install_paused"));
+  const lim = createSiteLimiter("chatgpt", { now: () => 1_766_000_000_000, sleep: async () => {} });
+  await assert.rejects(() => lim.request("https://chatgpt.com/x", {}, ac.signal), /install_paused/);
+
+  await import("../content/shared.js");
+  const { createMessageHandler } = await import("../background/message_handler.mjs");
+  const origFetch = globalThis.fetch;
+  let daemonWrites = 0;
+  globalThis.fetch = async () => { daemonWrites++; return { ok: true, status: 200, json: async () => ({}) }; };
+  try {
+    const tracker = createPairingTracker();
+    tracker.setEnabled(false);
+    const handler = createMessageHandler({
+      extAPI: { runtime: { getURL: (p) => `chrome-extension://id/${p}` } },
+      storage: createMemoryStorage({ pair: { endpoint: "http://127.0.0.1:17890", token: "tok_p" } }),
+      pairingTracker: tracker,
+      wsClient: { isConnected: () => false, reconnect: async () => {}, close: () => {} },
+      limiters: { chatgpt: lim, claude: lim, gemini: lim },
+      cfClearedProviders: new Set(),
+      triggerPull: async () => {},
+      logWarn: () => {},
+    });
+    const res = await handler(
+      { type: "route", hint: { kind: "email", raw: "a@example.org", label: "a" } },
+      { url: "https://chatgpt.com/", frameId: 0 },
+    );
+    assert.equal(res.route, null);
+    assert.equal(daemonWrites, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

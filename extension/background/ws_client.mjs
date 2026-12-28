@@ -39,6 +39,7 @@ export function createWsClient({
   let connectPromise = null;
   let connectEpoch = -1;
   let connectSeq = 0;
+  let authFailedEpoch = -1;
 
   const getFetch = () => (fetchImpl !== undefined ? fetchImpl : globalThis.fetch);
 
@@ -201,6 +202,7 @@ export function createWsClient({
 
     if (!isSessionAlive()) return { stop: true };
     if (res.status === 401 || res.status === 403) {
+      authFailedEpoch = ctx.boundEpoch;
       close();
       return { stop: true, status: res.status };
     }
@@ -285,6 +287,7 @@ export function createWsClient({
   }
 
   function reconnect({ newlyPaired = false } = {}) {
+    if (newlyPaired) authFailedEpoch = -1;
     if (connectPromise && !newlyPaired && connectEpoch === pairingTracker.getEpoch()) {
       return connectPromise;
     }
@@ -304,6 +307,11 @@ export function createWsClient({
 
       const boundEpoch = pairingTracker.getEpoch();
       connectEpoch = boundEpoch;
+      if (shouldSignalNewPair) {
+        authFailedEpoch = -1;
+      } else if (authFailedEpoch === boundEpoch) {
+        return;
+      }
       if (!shouldSignalNewPair && isConnectedOrConnecting()) return;
 
       const installID = await ensureInstallID(storage);
@@ -325,7 +333,6 @@ export function createWsClient({
         browserInfo,
         shouldSignalNewPair,
         boundEpoch,
-        attemptID,
       };
 
       if (attemptID !== connectSeq || pairingTracker.getEpoch() !== boundEpoch) return;

@@ -1,5 +1,6 @@
 import { parseClaudeConversation } from "../parsers/claude.mjs";
 import { sanitizeLabel } from "../accounts.mjs";
+import { collectOverlapPages } from "./paginate.mjs";
 
 const HOST = "https://claude.ai";
 
@@ -28,35 +29,19 @@ export async function createClaudeSources(request) {
         ...(targets.length === 1 && email ? [email] : []),
       ].filter(Boolean),
       label: sanitizeLabel(orgName || email || "claude"),
-      async list(sinceMs = 0) {
-        const byID = new Map();
-        let offset = 0;
-        const limit = 30;
-        while (true) {
-          const res = await request(
-            `${HOST}/api/organizations/${encodeURIComponent(org.uuid)}/chat_conversations?limit=${limit}&offset=${offset}`,
-          );
-          const items = await res.json();
-          if (!Array.isArray(items) || items.length === 0) break;
-
-          let allOlderThanWatermark = true;
-          for (const item of items) {
-            if (!item?.uuid) continue;
-            const updatedMs = Date.parse(item.updated_at) || 0;
-            if (sinceMs <= 0 || updatedMs === 0 || updatedMs >= sinceMs) {
-              allOlderThanWatermark = false;
-              byID.set(item.uuid, {
-                conv_id: item.uuid,
-                title: item.name || "",
-                updated_at_ms: updatedMs,
-                kind: "chat",
-              });
-            }
-          }
-          if ((sinceMs > 0 && allOlderThanWatermark) || items.length < limit) break;
-          offset += Math.max(1, items.length - 1);
-        }
-        return [...byID.values()];
+      list(sinceMs = 0) {
+        return collectOverlapPages({
+          limit: 30,
+          sinceMs,
+          fetchPage: async (offset, limit) => {
+            const res = await request(
+              `${HOST}/api/organizations/${encodeURIComponent(org.uuid)}/chat_conversations?limit=${limit}&offset=${offset}`,
+            );
+            return await res.json();
+          },
+          mapItem: (item) =>
+            item?.uuid && { conv_id: item.uuid, title: item.name || "", updated_at_ms: Date.parse(item.updated_at) || 0, kind: "chat" },
+        });
       },
       async read(meta) {
         const url = `${HOST}/api/organizations/${encodeURIComponent(org.uuid)}/chat_conversations/${encodeURIComponent(meta.conv_id)}?tree=True&rendering_mode=messages&render_all_tools=true`;
@@ -65,9 +50,4 @@ export async function createClaudeSources(request) {
       },
     };
   });
-}
-
-export async function createClaudeSource(request) {
-  const sources = await createClaudeSources(request);
-  return sources[0];
 }

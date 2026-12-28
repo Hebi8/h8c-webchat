@@ -3,28 +3,7 @@ import assert from "node:assert/strict";
 
 import { createPairingTracker, ensureGeminiSessionDNR } from "../background/daemon_client.mjs";
 import { createWsClient } from "../background/ws_client.mjs";
-
-function createMemoryStorage(initial = {}) {
-  const data = { ...initial };
-  return {
-    data,
-    async get(keys) {
-      if (keys == null) return { ...data };
-      if (typeof keys === "string") {
-        return keys in data ? { [keys]: structuredClone(data[keys]) } : {};
-      }
-      return {};
-    },
-    async set(items) {
-      for (const [k, v] of Object.entries(items)) {
-        data[k] = structuredClone(v);
-      }
-    },
-    async remove(key) {
-      delete data[key];
-    },
-  };
-}
+import { createMemoryStorage } from "./helpers.mjs";
 
 test("wsClient uses HTTP long-poll immediately on safari-web-extension: and resolves reconnect after handshake", async () => {
   await import("../content/shared.js");
@@ -402,5 +381,46 @@ test("stale reconnect with delayed install_meta read never clobbers a newer newl
   assert.equal(client.isConnected(), true);
   assert.equal(client.isHealthy(), true);
   assert.equal(seenTokens.every((t) => t === "Bearer tok_new"), true, `unexpected tokens: ${seenTokens.join(",")}`);
+  client.close();
+});
+
+test("wsClient suppresses same-epoch reconnect after poll 401 until newlyPaired or token changes", async () => {
+  await import("../content/shared.js");
+  const storage = createMemoryStorage({
+    pair: { endpoint: "http://127.0.0.1:17890", token: "tok_bad" },
+    install_id: "swci_auth_test",
+  });
+  let pollCalls = 0;
+  let allowToken = "tok_good";
+  const fetchImpl = async (_url, opts) => {
+    pollCalls++;
+    if (opts.headers.Authorization === `Bearer ${allowToken}`) {
+      const body = JSON.parse(opts.body);
+      if (body.handshake) {
+        return { ok: true, status: 200, async json() { return { events: [{ type: "ready", enabled: true }] }; } };
+      }
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener("abort", () => reject(opts.signal.reason || new Error("aborted")), { once: true });
+      });
+    }
+    return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+  };
+  const client = createWsClient({
+    storage,
+    pairingTracker: createPairingTracker(),
+    fetchImpl,
+    loc: { protocol: "safari-web-extension:" },
+    logWarn: () => {},
+  });
+
+  await client.reconnect();
+  assert.equal(pollCalls, 1);
+  await client.reconnect();
+  assert.equal(pollCalls, 1, "same-epoch reconnect must be suppressed after 401");
+
+  await storage.set({ pair: { endpoint: "http://127.0.0.1:17890", token: "tok_good" } });
+  await client.reconnect();
+  assert.equal(pollCalls >= 2, true);
+  assert.equal(client.isConnected(), true);
   client.close();
 });

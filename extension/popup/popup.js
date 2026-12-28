@@ -68,13 +68,6 @@ $("form").onsubmit = (event) => {
   connect(true);
 };
 
-const inspectBtn = $("#inspect");
-if (inspectBtn) {
-  inspectBtn.onclick = () => {
-    Spine.message("inspect").catch((err) => status(err.message));
-  };
-}
-
 syncBtn.onclick = async () => {
   syncBtn.disabled = true;
   status("同步中…", true);

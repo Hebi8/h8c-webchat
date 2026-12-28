@@ -38,6 +38,8 @@ import {
   syncSingleStream,
 } from "../background/sync_scheduler.mjs";
 
+import { createMemoryStorage } from "./helpers.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extRoot = path.resolve(__dirname, "..");
 
@@ -47,35 +49,6 @@ function wrapBatch(rpcID, payload, errCode = null) {
       ? ["wrb.fr", rpcID, null, null, null, [errCode]]
       : ["wrb.fr", rpcID, JSON.stringify(payload), null, null, null, "generic"];
   return `)]}'\n\n123\n${JSON.stringify([row])}\n`;
-}
-
-function createMemoryStorage() {
-  const data = {};
-  return {
-    data,
-    async get(keys) {
-      if (keys == null) return { ...data };
-      if (typeof keys === "string") {
-        return keys in data ? { [keys]: structuredClone(data[keys]) } : {};
-      }
-      if (Array.isArray(keys)) {
-        const out = {};
-        for (const k of keys) {
-          if (k in data) out[k] = structuredClone(data[k]);
-        }
-        return out;
-      }
-      return {};
-    },
-    async set(items) {
-      for (const [k, v] of Object.entries(items)) {
-        data[k] = structuredClone(v);
-      }
-    },
-    async remove(key) {
-      delete data[key];
-    },
-  };
 }
 
 test("manifest.json stays zero-window and references existing assets", () => {
@@ -709,3 +682,96 @@ test("GS7W1 fallback, slot-10 subagent isolation, Canvas slot-14 body, real last
   assert.equal(savedCursors.at(-1).last_error, "");
 });
 
+test("Gemini multi-turn running turn without cand0 stays running instead of leaking turn 1 phase", () => {
+  const newestFirst = [
+    [["c_0123456789abcdef", "r_2"], null, [["start task"]], null, [1766000002, 0]],
+    [
+      ["c_0123456789abcdef", "r_1"],
+      null,
+      [["hi"]],
+      [[[null, ["done"], null, null, null, null, null, null, [2]]]],
+      [1766000001, 0],
+    ],
+  ];
+  const parsed = parseGeminiDetail({ conv_id: "c_0123456789abcdef", kind: "chat" }, newestFirst);
+  assert.equal(parsed.status, "running");
+
+  const withIncompleteProgress = parseGeminiDetail(
+    { conv_id: "c_0123456789abcdef", kind: "task" },
+    [
+      [
+        ["c_0123456789abcdef", "r_2"],
+        null,
+        [["run step"]],
+        [
+          [[null, ["partial"], null, null, null, null, null, null, [2]]],
+          null,
+          null,
+          null,
+          [[null, null, null, null, null, null, null, null, null, null, null, null, [[], null, [], "", null, null, null, null, "Step", null, [], null, null, false]]],
+        ],
+        [1766000002, 0],
+      ],
+    ],
+  );
+  assert.equal(withIncompleteProgress.status, "running");
+
+  for (const terminal of ["completed", "failed", "cancelled"]) {
+    const doneNoCand0 = parseGeminiDetail(
+      { conv_id: "c_0123456789abcdef", kind: "task", status: terminal },
+      [[
+        ["c_0123456789abcdef", "r_2"],
+        null,
+        [["run step"]],
+        [null, null, null, null, [[null, null, null, null, null, null, null, null, null, null, null, null, [[], null, [], "", null, null, null, null, "Step", null, [], null, null, true]]]],
+        [1766000002, 0],
+      ]],
+    );
+    assert.equal(doneNoCand0.status, terminal);
+    const afterRunningTurn1 = parseGeminiDetail(
+      { conv_id: "c_0123456789abcdef", kind: "task", status: terminal },
+      [
+        [["c_0123456789abcdef", "r_2"], null, [["final turn"]], null, [1766000002, 0]],
+        [["c_0123456789abcdef", "r_1"], null, [["turn 1"]], [[[null, ["streaming"], null, null, null, null, null, null, [1]]]], [1766000001, 0]],
+      ],
+    );
+    assert.equal(afterRunningTurn1.status, terminal);
+  }
+});
+
+test("ChatGPT parser attaches single-call tool output under non-tool parent and preserves initial turn_key", () => {
+  const raw = {
+    conversation_id: "gpt_conv_1",
+    title: "tool test",
+    current_node: "a_final",
+    mapping: {
+      root: { id: "root", parent: null, message: null },
+      u1: { id: "u1", parent: "root", message: { id: "u1", author: { role: "user" }, content: { parts: ["search"] } } },
+      a_call: {
+        id: "a_call",
+        parent: "u1",
+        message: { id: "a_call", author: { role: "assistant" }, recipient: "web.search", content: { text: "q" } },
+      },
+      a_thought: {
+        id: "a_thought",
+        parent: "a_call",
+        message: { id: "a_thought", author: { role: "assistant" }, content: { content_type: "reasoning_recap", text: "thinking" } },
+      },
+      t1: {
+        id: "t1",
+        parent: "a_thought",
+        message: { id: "t1", author: { role: "tool" }, status: "finished_successfully", content: { parts: ["result body"] } },
+      },
+      a_final: {
+        id: "a_final",
+        parent: "t1",
+        message: { id: "a_final", author: { role: "assistant" }, content: { parts: ["final answer"] } },
+      },
+    },
+  };
+  const parsed = parseChatGPTConversation(raw);
+  assert.equal(parsed.messages.length, 2);
+  assert.equal(parsed.messages[1].turn_key, "a_call");
+  assert.equal(parsed.messages[1].calls[0].output, "result body");
+  assert.equal(parsed.messages[1].text, "final answer");
+});

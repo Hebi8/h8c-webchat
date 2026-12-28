@@ -1,4 +1,4 @@
-import { resolveCapsuleAccount, sanitizeLabel, sha256Hex16 } from "./accounts.mjs";
+import { isPlaceholderKey, resolveCapsuleAccount, sanitizeLabel, sha256Hex16 } from "./accounts.mjs";
 import { callDaemon, detectBrowserIdentity, ensureInstallID, generateInstallID } from "./daemon_client.mjs";
 
 export function createMessageHandler({
@@ -155,14 +155,6 @@ export function createMessageHandler({
     pairingTracker.syncPair(pair);
     const reqEpoch = pairingTracker.getEpoch();
 
-    if (msg.type === "inspect") {
-      const { nonce } = await runDaemon(pair, "auth/nonce", "POST");
-      await extAPI.tabs.create({
-        url: `${Spine.endpoint(pair.endpoint)}/#bootstrap=${encodeURIComponent(nonce)}`,
-      });
-      return true;
-    }
-
     if (sender.url === extAPI.runtime.getURL("popup/popup.html")) {
       return handlePopupMessage(msg, pair);
     }
@@ -179,7 +171,7 @@ export function createMessageHandler({
         const sKey = `gemini_slot:${slotID}`;
         if (!(await storage.get(sKey))[sKey]) {
           await storage.set({ [sKey]: true });
-          if (pair?.token) triggerPull("gemini").catch(logWarn);
+          if (pair?.token && pairingTracker.isEnabled()) triggerPull("gemini").catch(logWarn);
         }
       }
     }
@@ -220,7 +212,7 @@ export function createMessageHandler({
       }
     }
 
-    if (activeAccount.account_key === `${provider}:default` || /^gemini:u\d+$/.test(activeAccount.account_key)) {
+    if (isPlaceholderKey(provider, activeAccount.account_key)) {
       return { route: null, aliases, alias: "" };
     }
 
@@ -230,6 +222,10 @@ export function createMessageHandler({
     let route = canUseCache
       ? pairingTracker.getCachedAccount(provider, activeAccount.account_key, cleanLabel)
       : null;
+
+    if (!route && msg.type === "route" && !pairingTracker.isEnabled()) {
+      return { route: null, aliases, alias: activeAccount === base ? "" : activeAccount.label };
+    }
 
     if (!route) {
       route = await runDaemon(pair, "accounts", "PUT", {
