@@ -2,7 +2,7 @@
 
 Standalone, headless browser WebChat capture sidecar for **[`Hebi8/hebi8XC`](https://github.com/Hebi8/hebi8XC) (`h8c`)**, and optional external plugin managed by **`Spine.app`** (**[`Hebi8/hebi8-spine`](https://github.com/Hebi8/hebi8-spine)**).
 
-`h8c-webchat` pairs a zero-window MV3 browser extension (Chrome / Chromium / Safari) with a pure-Go (`CGO_ENABLED=0`) loopback daemon on `127.0.0.1:17890`. It captures ChatGPT, Claude, and Gemini web conversations (including Gemini Tasks and subagent trees) into a local SQLite staging store (`webchat.db`) and pushes transcripts directly into local `h8c`'s Unix `control.sock` (`POST /v1/sessions/webchat`).
+`h8c-webchat` pairs a zero-window MV3 browser extension (Chrome / Chromium / Safari) with a pure-Go (`CGO_ENABLED=0`) loopback daemon on `127.0.0.1:17890`. It captures ChatGPT, Claude, and Gemini web conversations (including background tasks and subagent trees) into a local SQLite staging store (`webchat.db`) and pushes transcripts directly into local `h8c`'s Unix `control.sock` (`POST /v1/sessions/webchat`).
 
 When `h8s` (`hebi8-spine`) is also installed locally, `h8c-webchat` exposes an optional `GET /api/v1/spine/open` hook so the browser opening capsule can render `<spine_context>` seamlessly; if `h8s` is absent, capture continues normally and the hook returns an empty payload without error.
 
@@ -66,13 +66,18 @@ By default, `h8c-webchat` stores configuration and state under standard XDG dire
 
 If legacy `~/.config/spine-webchat`, `~/.local/share/spine-webchat`, or `~/Applications/SpineWebChatExtension` directories already exist on disk and the new `h8c-webchat` path does not, `h8c-webchat` transparently reuses the existing paths and `127.0.0.1:17890` listener so already-paired Chrome and Safari extensions continue working without re-pairing.
 
+## Documentation
+
+- [FOCUS.md](FOCUS.md) — Scope, active priorities, invariants, and non-goals.
+- [docs/README.md](docs/README.md) — Architecture, wire contracts, SQLite schema, and contributor guide index.
+
 ## Development & Verification
 
 ```sh
 make check
 ```
 
-Runs the privacy gate (worktree, staged index, and full git history), `gofmt`, `CGO_ENABLED=0 go vet ./...`, `CGO_ENABLED=0 go build ./...`, Go unit and race tests, and Node extension tests (`node --test extension/test/*.test.mjs`).
+Runs the privacy gate (worktree, staged index, and full git history), test-health and file-size ratchets, `gofmt`, `CGO_ENABLED=0 go vet ./...`, `CGO_ENABLED=0 go build ./...`, Go unit and race tests, and Node extension tests (`node --test extension/test/*.test.mjs`). Run `make check-attribution` to verify commit attribution hygiene.
 
 ## License
 
