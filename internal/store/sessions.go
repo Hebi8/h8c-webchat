@@ -101,7 +101,8 @@ func (s *Store) UpsertSession(c transcript.Conversation) (int64, error) {
 		} else if oldParent == "" && (oldKind == "chat" || oldKind == "task" || oldKind == "scheduled") && c.ParentKey != "" && !c.ParentConfirmed {
 			return 0, fmt.Errorf("refusing unconfirmed reparent of top-level session %s", key)
 		}
-		if c.UpdatedAtMs > 0 && oldUpdated > c.UpdatedAtMs && len(c.Messages) <= oldMsgCount {
+		if (c.UpdatedAtMs > 0 && oldUpdated > c.UpdatedAtMs && len(c.Messages) <= oldMsgCount) ||
+			(c.UpdatedAtMs == 0 && oldUpdated > 0 && len(c.Messages) < oldMsgCount) {
 			return oldRev, nil
 		}
 	}
@@ -138,7 +139,7 @@ func (s *Store) UpsertSession(c transcript.Conversation) (int64, error) {
 	if exists && rawHash == oldHash {
 		changed := false
 		if c.UpdatedAtMs > oldUpdated {
-			if _, err := tx.Exec(`UPDATE sessions SET updated_at_ms = ? WHERE session_key = ?`, c.UpdatedAtMs, key); err != nil {
+			if _, err := tx.Exec(`UPDATE sessions SET updated_at_ms = ?, h8c_synced_at = 0 WHERE session_key = ?`, c.UpdatedAtMs, key); err != nil {
 				return 0, err
 			}
 			changed = true

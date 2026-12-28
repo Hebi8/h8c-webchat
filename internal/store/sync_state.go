@@ -142,10 +142,6 @@ func (s *Store) ListCursors() ([]SyncCursor, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertCursor(c SyncCursor) (SyncCursor, error) {
-	return s.UpsertCursorWithReset(c, false)
-}
-
 func (s *Store) UpsertCursorWithReset(c SyncCursor, reset bool) (SyncCursor, error) {
 	if !transcript.IsProvider(c.Provider) {
 		return SyncCursor{}, fmt.Errorf("invalid cursor provider %q", c.Provider)

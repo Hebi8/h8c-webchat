@@ -76,6 +76,39 @@ func makeIsolatedPaths(t *testing.T, home string, extra map[string]string) confi
 	return config.ResolveWithOS(func(k string) string { return env[k] }, home, runtime.GOOS)
 }
 
+func startTestDaemon(t *testing.T, extraEnv map[string]string, modify func(*Config)) (string, *Server, *store.Store, config.Paths, string) {
+	t.Helper()
+	paths := makeIsolatedPaths(t, t.TempDir(), extraEnv)
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cfg := Config{ListenAddr: "127.0.0.1:0", Paths: paths, Store: db, PairingToken: tok}
+	if modify != nil {
+		modify(&cfg)
+	}
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+	return base, srv, db, paths, tok
+}
+
 func TestLoopbackSecurityHealthAuthWSAndSessions(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
@@ -234,8 +267,26 @@ func TestLoopbackSecurityHealthAuthWSAndSessions(t *testing.T) {
 		t.Fatalf("expected pull frame, got %s (err=%v)", pullMsg, err)
 	}
 
-	// 4. Session upsert + 2-hop subsession tree + cursor upsert.
-	resCur, rawCur := doJSON(t, client, "PUT", base2+"/api/v1/sync/cursors", pairingToken, "", "", store.SyncCursor{
+	// 4. Logout revokes session token cleanly.
+	if resLogout, _ := doJSON(t, client, "POST", base2+"/api/v1/auth/logout", exResp.SessionToken, base2, "", nil); resLogout.StatusCode != http.StatusOK {
+		t.Fatalf("logout status=%d", resLogout.StatusCode)
+	}
+	if resAfterLogout, _ := doJSON(t, client, "GET", base2+"/api/v1/accounts", exResp.SessionToken, base2, "", nil); resAfterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", resAfterLogout.StatusCode)
+	}
+
+	cancel2()
+	<-errCh2
+	if srv2.ConnectedWSClients() != 0 {
+		t.Fatalf("expected 0 WS clients after server shutdown, got %d", srv2.ConnectedWSClients())
+	}
+}
+
+func TestSessionTreeAndCursorUpsert(t *testing.T) {
+	base, _, _, _, pairingToken := startTestDaemon(t, nil, nil)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resCur, rawCur := doJSON(t, client, "PUT", base+"/api/v1/sync/cursors", pairingToken, "", "", store.SyncCursor{
 		Provider:    "gemini",
 		AccountKey:  "gemini:acct1",
 		Stream:      "history:u0",
@@ -259,7 +310,7 @@ func TestLoopbackSecurityHealthAuthWSAndSessions(t *testing.T) {
 		Messages:    []transcript.Message{{TurnKey: "t1:u", Role: "user", Text: "Audit"}},
 		ChildIDs:    []string{"c_1111222233334444"},
 	}
-	if resPost, _ := doJSON(t, client, "POST", base2+"/api/v1/sessions", pairingToken, "", "", rootConv); resPost.StatusCode != http.StatusOK {
+	if resPost, _ := doJSON(t, client, "POST", base+"/api/v1/sessions", pairingToken, "", "", rootConv); resPost.StatusCode != http.StatusOK {
 		t.Fatalf("POST root session=%d", resPost.StatusCode)
 	}
 	subConv := transcript.Conversation{
@@ -274,29 +325,15 @@ func TestLoopbackSecurityHealthAuthWSAndSessions(t *testing.T) {
 		UpdatedAtMs:     1766000105000,
 		Messages:        []transcript.Message{{TurnKey: "s1:a", Role: "assistant", Text: "Checked", Thinking: "Deep check"}},
 	}
-	doJSON(t, client, "POST", base2+"/api/v1/sessions", pairingToken, "", "", subConv)
-	doJSON(t, client, "PUT", base2+"/api/v1/subsessions/state", pairingToken, "", "", map[string]string{
+	doJSON(t, client, "POST", base+"/api/v1/sessions", pairingToken, "", "", subConv)
+	doJSON(t, client, "PUT", base+"/api/v1/subsessions/state", pairingToken, "", "", map[string]string{
 		"provider": "gemini",
 		"child_id": "c_1111222233334444",
 		"state":    "done",
 	})
-	_, rawTree := doJSON(t, client, "GET", base2+"/api/v1/session?key=gemini:c_f00d0001aaaa2222&tree=1", exResp.SessionToken, base2, "", nil)
+	_, rawTree := doJSON(t, client, "GET", base+"/api/v1/session?key=gemini:c_f00d0001aaaa2222&tree=1", pairingToken, base, "", nil)
 	if !bytes.Contains(rawTree, []byte("c_1111222233334444")) || !bytes.Contains(rawTree, []byte("Deep check")) {
 		t.Fatalf("expected nested subagent tree, got %s", rawTree)
-	}
-
-	// 5. Logout revokes session token cleanly.
-	if resLogout, _ := doJSON(t, client, "POST", base2+"/api/v1/auth/logout", exResp.SessionToken, base2, "", nil); resLogout.StatusCode != http.StatusOK {
-		t.Fatalf("logout status=%d", resLogout.StatusCode)
-	}
-	if resAfterLogout, _ := doJSON(t, client, "GET", base2+"/api/v1/accounts", exResp.SessionToken, base2, "", nil); resAfterLogout.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 after logout, got %d", resAfterLogout.StatusCode)
-	}
-
-	cancel2()
-	<-errCh2
-	if srv2.ConnectedWSClients() != 0 {
-		t.Fatalf("expected 0 WS clients after server shutdown, got %d", srv2.ConnectedWSClients())
 	}
 }
 
@@ -444,60 +481,71 @@ echo '{"xml":"<spine_context scope=\"repo:Hebi8/h8c-webchat\">hello</spine_conte
 }
 
 func TestWSTokenExpiryConcurrentDisconnectRace(t *testing.T) {
-	home := t.TempDir()
-	paths := makeIsolatedPaths(t, home, nil)
-	pairingToken, err := config.EnsureToken(paths.TokenFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := store.Open(paths.DBFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	srv, err := NewServer(Config{
-		ListenAddr:   "127.0.0.1:0",
-		Paths:        paths,
-		Store:        db,
-		PairingToken: pairingToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, errCh, err := srv.Start(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cancel()
-		<-errCh
-	}()
-
+	base, srv, db, _, _ := startTestDaemon(t, nil, nil)
+	ctx := t.Context()
 	wsURL := strings.Replace(base, "http://", "ws://", 1) + "/api/v1/ws"
+
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tok, terr := db.CreateSessionToken(25 * time.Millisecond)
+			tok, terr := db.CreateSessionToken(time.Minute)
 			if terr != nil {
+				t.Errorf("CreateSessionToken: %v", terr)
 				return
 			}
 			conn, _, derr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 				HTTPHeader: http.Header{"Origin": []string{base}},
 			})
 			if derr != nil {
+				t.Errorf("Dial: %v", derr)
 				return
 			}
 			auth, _ := json.Marshal(map[string]string{"type": "auth", "token": tok, "client": "workbench"})
-			_ = conn.Write(ctx, websocket.MessageText, auth)
-			_, _, _ = conn.Read(ctx)
-			time.Sleep(24 * time.Millisecond)
+			if err := conn.Write(ctx, websocket.MessageText, auth); err != nil {
+				_ = conn.CloseNow()
+				t.Errorf("Write(auth): %v", err)
+				return
+			}
+			if _, msg, err := conn.Read(ctx); err != nil || !bytes.Contains(msg, []byte(`"ready"`)) {
+				_ = conn.CloseNow()
+				t.Errorf("Read(ready): %q err=%v", msg, err)
+				return
+			}
+			doneRevoke := make(chan struct{})
+			go func() {
+				defer close(doneRevoke)
+				srv.ws.revokeToken(tok)
+			}()
 			_ = conn.CloseNow()
+			<-doneRevoke
 		}()
 	}
 	wg.Wait()
+
+	// Verify server-side expiry timer closes an idle authenticated socket cleanly (no time.Sleep).
+	shortTok, err := db.CreateSessionToken(40 * time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{base}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	auth, _ := json.Marshal(map[string]string{"type": "auth", "token": shortTok, "client": "workbench"})
+	if err := conn.Write(ctx, websocket.MessageText, auth); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := conn.Read(ctx); err != nil || !bytes.Contains(msg, []byte(`"ready"`)) {
+		t.Fatalf("expected ready frame for short-TTL socket, got %q err=%v", msg, err)
+	}
+	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer readCancel()
+	if _, _, err := conn.Read(readCtx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("expected StatusPolicyViolation from server expiry timer, got %v", err)
+	}
 }

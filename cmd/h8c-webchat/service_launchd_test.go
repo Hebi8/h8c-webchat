@@ -247,3 +247,70 @@ func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
 		t.Fatal("plist should be removed after successful uninstall")
 	}
 }
+
+func TestCLIServiceInstallRestoresLegacyOnMidLoopBootoutFailure(t *testing.T) {
+	home := t.TempDir()
+	agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leg1 := filepath.Join(agentsDir, "com.hebi8.swc.plist")
+	leg2 := filepath.Join(agentsDir, "io.github.hebi8.swc.plist")
+	_ = os.WriteFile(leg1, []byte("legacy1"), 0o600)
+	_ = os.WriteFile(leg2, []byte("legacy2"), 0o600)
+
+	origRunner := launchctlRunner
+	t.Cleanup(func() { launchctlRunner = origRunner })
+
+	var restored []string
+	launchctlRunner = func(_ context.Context, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "print":
+			if args[1] == "gui/501/com.hebi8.swc" || args[1] == "gui/501/io.github.hebi8.swc" {
+				return []byte("loaded"), nil
+			}
+			return []byte("not loaded"), errors.New("not loaded")
+		case "bootout":
+			if args[1] == "gui/501/io.github.hebi8.swc" {
+				return []byte("EPERM"), errors.New("EPERM")
+			}
+			return []byte("ok"), nil
+		case "bootstrap":
+			restored = append(restored, args[2])
+			return []byte("ok"), nil
+		default:
+			return []byte("ok"), nil
+		}
+	}
+
+	plistPath := filepath.Join(agentsDir, launchAgentLabel+".plist")
+	err := installLaunchAgentWithRollback(t.Context(), "gui/501", agentsDir, "gui/501/"+launchAgentLabel, plistPath, "<plist/>")
+	if err == nil {
+		t.Fatal("expected installLaunchAgentWithRollback to fail when second legacy bootout fails")
+	}
+	if len(restored) != 1 || restored[0] != leg1 {
+		t.Fatalf("expected only loaded legacy plist %s to be restored, got %v", leg1, restored)
+	}
+
+	// An unloaded legacy plist on disk must NOT be bootstrapped during rollback.
+	restored = nil
+	launchctlRunner = func(_ context.Context, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "print":
+			return []byte("not loaded"), errors.New("not loaded")
+		case "bootstrap":
+			restored = append(restored, args[2])
+			return []byte("fail"), errors.New("bootstrap fail")
+		default:
+			return []byte("ok"), nil
+		}
+	}
+	if err := installLaunchAgentWithRollback(t.Context(), "gui/501", agentsDir, "gui/501/"+launchAgentLabel, plistPath, "<plist/>"); err == nil {
+		t.Fatal("expected rollback error on bootstrap failure")
+	}
+	for _, r := range restored {
+		if r == leg1 || r == leg2 {
+			t.Fatalf("rollback must not bootstrap previously stopped legacy plist %s, got %v", r, restored)
+		}
+	}
+}

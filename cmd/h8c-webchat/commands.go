@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -144,17 +143,8 @@ func callLocalDaemon(ctx context.Context, cleanAddr, token, method, apiPath stri
 }
 
 func syncExtensionDirs(paths config.Paths) error {
-	primary := paths.ManagedExtensionDir()
-	if _, err := extensionfs.SyncManagedDir(primary); err != nil {
-		return err
-	}
-	legacy := paths.LegacyManagedExtensionDir()
-	if filepath.Clean(legacy) != filepath.Clean(primary) {
-		if _, statErr := os.Stat(filepath.Join(legacy, "manifest.json")); statErr == nil {
-			_, _ = extensionfs.SyncManagedDir(legacy)
-		}
-	}
-	return nil
+	_, err := extensionfs.SyncManagedDirs(paths.ManagedExtensionDir(), paths.LegacyManagedExtensionDir())
+	return err
 }
 
 type statusReport struct {

@@ -30,11 +30,6 @@ func FormatWebchatKey(provider, convID string) string {
 	return "webchat:" + rest
 }
 
-// CanonicalWebchatKey is an alias for FormatWebchatKey.
-func CanonicalWebchatKey(provider, convID string) string {
-	return FormatWebchatKey(provider, convID)
-}
-
 func escapeKeySegment(s string) string {
 	if s == "" {
 		return ""
@@ -71,17 +66,4 @@ func canonicalAgent(provider string) string {
 		p = p[:32]
 	}
 	return "webchat:" + p
-}
-
-// ParseWebchatKey parses "webchat:<provider>:<convID>" back into escaped provider and convID segments.
-func ParseWebchatKey(key string) (provider, convID string, ok bool) {
-	rest, found := strings.CutPrefix(strings.TrimSpace(key), "webchat:")
-	if !found {
-		return "", "", false
-	}
-	p, c, found := strings.Cut(rest, ":")
-	if !found || p == "" || c == "" {
-		return "", "", false
-	}
-	return p, c, true
 }

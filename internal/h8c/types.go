@@ -93,17 +93,12 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("h8c http %d", e.StatusCode)
 }
 
-// MapWebchatRequest converts a local session snapshot into a snapshot-mode h8c WebchatRequest.
-func MapWebchatRequest(provider, convID, parentKey, title, model, project string, spawned bool, createdAtMs, updatedAtMs int64, msgs []transcript.Message) WebchatRequest {
-	return MapWebchatRequestWithAccount(provider, convID, parentKey, title, model, project, "", spawned, createdAtMs, updatedAtMs, msgs)
-}
-
 // MapWebchatRequestWithAccount converts a local session snapshot into a snapshot-mode h8c WebchatRequest,
 // mapping the clean scope to Project and the plain account_key to ProjectPath (matching hebi8-spine resolveH8CWebLens).
 func MapWebchatRequestWithAccount(provider, convID, parentKey, title, model, project, accountKey string, spawned bool, createdAtMs, updatedAtMs int64, msgs []transcript.Message) WebchatRequest {
 	req := WebchatRequest{
 		Mode:        "snapshot",
-		Key:         CanonicalWebchatKey(provider, convID),
+		Key:         FormatWebchatKey(provider, convID),
 		Agent:       canonicalAgent(provider),
 		App:         provider,
 		Title:       title,
@@ -116,7 +111,7 @@ func MapWebchatRequestWithAccount(provider, convID, parentKey, title, model, pro
 	}
 	if parentKey != "" {
 		if p, c, ok := strings.Cut(parentKey, ":"); ok && c != "" {
-			if pk := CanonicalWebchatKey(p, c); pk != req.Key {
+			if pk := FormatWebchatKey(p, c); pk != req.Key {
 				req.Parent = pk
 			}
 		}

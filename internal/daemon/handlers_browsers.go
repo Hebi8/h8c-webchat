@@ -7,8 +7,6 @@ import (
 	"html"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,18 +18,7 @@ import (
 )
 
 func (s *Server) syncManagedExtensionDirs() (bool, error) {
-	primary := s.paths.ManagedExtensionDir()
-	changed, err := extensionfs.SyncManagedDir(primary)
-	if err != nil {
-		return changed, err
-	}
-	legacy := s.paths.LegacyManagedExtensionDir()
-	if filepath.Clean(legacy) != filepath.Clean(primary) {
-		if _, statErr := os.Stat(filepath.Join(legacy, "manifest.json")); statErr == nil {
-			_, _ = extensionfs.SyncManagedDir(legacy)
-		}
-	}
-	return changed, nil
+	return extensionfs.SyncManagedDirs(s.paths.ManagedExtensionDir(), s.paths.LegacyManagedExtensionDir())
 }
 
 type BrowserInstallView struct {
@@ -153,7 +140,10 @@ func (s *Server) handleBrowserAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "sync extension dir: "+err.Error())
 			return
 		}
-		ticket := s.pairTickets.Issue(browserID, browserLabel)
+		ticket := s.pairTickets.Issue(pairTicket{
+			BrowserID:    strings.TrimSpace(browserID),
+			BrowserLabel: strings.TrimSpace(browserLabel),
+		})
 		expMs := time.Now().Add(pairTicketTTL).UnixMilli()
 		pairURL := fmt.Sprintf("%s/ext/pair?browser=%s&exp=%d#ticket=%s",
 			s.BaseURL(), url.QueryEscape(browserID), expMs, url.QueryEscape(ticket))
@@ -550,7 +540,7 @@ func (s *Server) handleExtPoll(w http.ResponseWriter, r *http.Request) {
 		events = append(events, s.ws.finishPoll(client)...)
 		writePollEvents(w, events)
 	case <-r.Context().Done():
-		s.ws.finishPoll(client)
+		s.ws.abortPoll(client)
 	case <-baseCtx.Done():
 		events = append(events, s.ws.finishPoll(client)...)
 		writePollEvents(w, events)

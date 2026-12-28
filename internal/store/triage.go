@@ -108,15 +108,18 @@ func (s *Store) GetSessionByH8CKey(h8cKey string) (Session, error) {
 	return sess, err
 }
 
-// SetSessionTriage persists the triage routing state and h8c sync metadata for a session.
-func (s *Store) SetSessionTriage(sessionKey, state, h8cKey string, h8cRev, h8cSyncedAt int64, lastErr string) error {
+// SetSessionTriage persists the triage routing state, h8c sync metadata, and optional effective scope_hint for a session.
+func (s *Store) SetSessionTriage(sessionKey, state, h8cKey, scopeHint string, h8cRev, h8cSyncedAt int64, lastErr string) error {
 	if !IsValidTriageState(state) {
 		return fmt.Errorf("invalid triage_state %q", state)
 	}
+	scopeHint = strings.TrimSpace(scopeHint)
 	res, err := s.db.Exec(`UPDATE sessions
-		SET triage_state = ?, h8c_key = ?, h8c_rev = ?, h8c_synced_at = ?, h8c_last_error = ?
+		SET triage_state = ?, h8c_key = ?,
+		    scope_hint = CASE WHEN ? != '' THEN ? ELSE scope_hint END,
+		    h8c_rev = ?, h8c_synced_at = ?, h8c_last_error = ?
 		WHERE session_key = ?`,
-		state, strings.TrimSpace(h8cKey), h8cRev, h8cSyncedAt, strings.TrimSpace(lastErr), sessionKey)
+		state, strings.TrimSpace(h8cKey), scopeHint, scopeHint, h8cRev, h8cSyncedAt, strings.TrimSpace(lastErr), sessionKey)
 	if err != nil {
 		return err
 	}
@@ -187,4 +190,21 @@ func ShouldAutoPromote(route Account, existingState string) bool {
 		return false
 	}
 	return true
+}
+
+// ReconcileEffectiveScopes aligns scope_hint on non-tombstoned sessions with the
+// merged effective accounts (including external h8s config.json overrides) without mutating web_accounts.
+func (s *Store) ReconcileEffectiveScopes(effective []Account) error {
+	if !s.hasTriageCols {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := rerouteSessionsWithAccountsTx(tx, effective, true); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

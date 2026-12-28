@@ -52,8 +52,8 @@ type Server struct {
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
 	bgWg            sync.WaitGroup
-	nonces          *nonceBook
-	pairTickets     *pairTicketBook
+	nonces          *ttlBook[struct{}]
+	pairTickets     *ttlBook[pairTicket]
 	ws              *wsHub
 	mux             *http.ServeMux
 }
@@ -104,8 +104,8 @@ func NewServer(cfg Config) (*Server, error) {
 		sessionLocks:    map[string]*sync.Mutex{},
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
-		nonces:          newNonceBook(),
-		pairTickets:     newPairTicketBook(),
+		nonces:          newTTLBook[struct{}]("swcn_", nonceTTL),
+		pairTickets:     newTTLBook[pairTicket]("swcp_", pairTicketTTL),
 		ws:              ws,
 		mux:             http.NewServeMux(),
 	}
@@ -187,10 +187,9 @@ func (s *Server) shouldAutoReloadExtension(installID, browserID, version string)
 	return true
 }
 
-func (s *Server) Handler() http.Handler       { return s.mux }
-func (s *Server) BaseURL() string             { return "http://" + s.boundAddr }
-func (s *Server) IssueBootstrapNonce() string { return s.nonces.Issue() }
-func (s *Server) ConnectedWSClients() int     { return s.ws.extensionCount() }
+func (s *Server) Handler() http.Handler   { return s.mux }
+func (s *Server) BaseURL() string         { return "http://" + s.boundAddr }
+func (s *Server) ConnectedWSClients() int { return s.ws.extensionCount() }
 func (s *Server) TriggerExtensionPull(p string) int {
 	return s.ws.broadcastFiltered(
 		map[string]string{"type": "pull", "provider": strings.TrimSpace(p)},
@@ -382,7 +381,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthNonce(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"nonce": s.nonces.Issue()})
+	writeJSON(w, http.StatusOK, map[string]string{"nonce": s.nonces.Issue(struct{}{})})
 }
 
 func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +395,7 @@ func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	authorized := false
 	if strings.TrimSpace(req.Nonce) != "" {
-		authorized = s.nonces.Consume(req.Nonce)
+		_, authorized = s.nonces.Consume(req.Nonce)
 	} else if tok := strings.TrimSpace(req.Token); tok != "" {
 		authorized = subtle.ConstantTimeCompare([]byte(tok), []byte(s.pairingToken)) == 1
 	}

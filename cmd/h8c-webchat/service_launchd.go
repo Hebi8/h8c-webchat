@@ -147,12 +147,18 @@ func installLaunchAgentWithRollback(ctx context.Context, guiDomain, agentsDir, s
 	}
 
 	type legacyEntry struct {
-		label     string
-		target    string
 		plistPath string
 		hadPlist  bool
+		wasLoaded bool
 	}
 	var migrated []legacyEntry
+	restoreLegacy := func() {
+		for _, leg := range migrated {
+			if leg.hadPlist && leg.wasLoaded {
+				_, _ = launchctlRunner(ctx, "bootstrap", guiDomain, leg.plistPath)
+			}
+		}
+	}
 	for _, legLabel := range legacyLaunchAgentLabels {
 		legPlist := filepath.Join(agentsDir, legLabel+".plist")
 		legTarget := guiDomain + "/" + legLabel
@@ -163,22 +169,14 @@ func installLaunchAgentWithRollback(ctx context.Context, guiDomain, agentsDir, s
 			continue
 		}
 		if uerr := unloadLaunchAgent(ctx, legTarget, legPlist, false); uerr != nil {
+			restoreLegacy()
 			return fmt.Errorf("unload legacy launch agent %s: %w", legLabel, uerr)
 		}
 		migrated = append(migrated, legacyEntry{
-			label:     legLabel,
-			target:    legTarget,
 			plistPath: legPlist,
 			hadPlist:  hasPlist,
+			wasLoaded: printErr == nil,
 		})
-	}
-
-	restoreLegacy := func() {
-		for _, leg := range migrated {
-			if leg.hadPlist {
-				_, _ = launchctlRunner(ctx, "bootstrap", guiDomain, leg.plistPath)
-			}
-		}
 	}
 
 	if err := os.WriteFile(plistPath, []byte(plistContent), 0o600); err != nil {

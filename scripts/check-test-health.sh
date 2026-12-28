@@ -12,11 +12,9 @@ import sys
 MAX_PROD_LINES = 1000
 MAX_TEST_LINES = 850
 MAX_GO_TEST_FUNC_LINES = 220
-LEGACY_GO_TEST_FUNC_CAPS = {
-    ("internal/daemon/server_test.go", "TestLoopbackSecurityHealthAuthWSAndSessions"): 223,
-}
-MAX_TIME_SLEEPS = 3
-MAX_UNIX_LISTENS = 2
+LEGACY_GO_TEST_FUNC_CAPS = {}
+MAX_TIME_SLEEPS = 0
+MAX_UNIX_LISTENS = 0
 
 TICKET_TEST_RE = re.compile(
     r"^\s*func\s+(Test(?:B\d+|Issue\d*|Ticket\d*|Bug\d*|PR\d+|Fix\d+)[A-Za-z0-9_]*)\s*\("

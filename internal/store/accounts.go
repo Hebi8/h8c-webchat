@@ -22,9 +22,11 @@ type Account struct {
 	InjectMode    string `json:"inject_mode,omitempty"`
 	CompilePolicy string `json:"compile_policy,omitempty"`
 	Discovered    bool   `json:"discovered,omitempty"`
-	LabelExplicit bool   `json:"label_explicit,omitempty"`
 	UpdatedAtMs   int64  `json:"-"`
 }
+
+// ValidateAccount normalizes and validates an account descriptor without writing to SQLite.
+func ValidateAccount(a *Account) error { return normalizeAndValidateAccount(a) }
 
 func normalizeAndValidateAccount(a *Account) error {
 	a.Label = strings.TrimSpace(a.Label)
@@ -118,7 +120,6 @@ func ResolveAccounts(accounts []Account, provider, key string) Account {
 	}
 	route.Provider, route.AccountKey, route.Label = provider, key, label
 	route.Discovered = best < 3 && provider != "*" && key != "*"
-	route.LabelExplicit = false
 	if strings.TrimSpace(route.Scope) == "" {
 		route.Scope = "workspace:general"
 	}
@@ -139,14 +140,14 @@ func (s *Store) ResolveRoute(provider, key string) (Account, error) {
 	return ResolveAccounts(accounts, provider, key), nil
 }
 
-func (s *Store) UpsertAccount(a Account) (Account, error) {
-	resolved, _, err := s.UpsertAccountChanged(a)
+func (s *Store) UpsertAccount(a Account, external ...Account) (Account, error) {
+	resolved, _, err := s.UpsertAccountChanged(a, external...)
 	return resolved, err
 }
 
 // UpsertAccountChanged checks in a pure WAL read transaction first (never blocked by concurrent writers)
 // before acquiring an IMMEDIATE write transaction when an actual account mutation is needed.
-func (s *Store) UpsertAccountChanged(a Account) (Account, bool, error) {
+func (s *Store) UpsertAccountChanged(a Account, external ...Account) (Account, bool, error) {
 	if err := normalizeAndValidateAccount(&a); err != nil {
 		return Account{}, false, err
 	}
@@ -175,7 +176,7 @@ func (s *Store) UpsertAccountChanged(a Account) (Account, bool, error) {
 		return Account{}, false, err
 	}
 	if changed && !a.Discovered {
-		if err := rerouteSessionsTx(tx); err != nil {
+		if err := rerouteSessionsTx(tx, external); err != nil {
 			return Account{}, false, err
 		}
 	}
@@ -192,7 +193,7 @@ func (s *Store) UpsertAccountChanged(a Account) (Account, bool, error) {
 }
 
 // DeleteAccount removes a non-global account route and re-evaluates affected sessions against remaining tiers.
-func (s *Store) DeleteAccount(provider, accountKey string) error {
+func (s *Store) DeleteAccount(provider, accountKey string, external ...Account) error {
 	provider = strings.TrimSpace(provider)
 	accountKey = strings.TrimSpace(accountKey)
 	if provider == "" || accountKey == "" {
@@ -210,47 +211,10 @@ func (s *Store) DeleteAccount(provider, accountKey string) error {
 	if _, err := tx.Exec(`DELETE FROM web_accounts WHERE provider = ? AND account_key = ?`, provider, accountKey); err != nil {
 		return err
 	}
-	if err := rerouteSessionsTx(tx); err != nil {
+	if err := rerouteSessionsTx(tx, external); err != nil {
 		return err
 	}
 	return tx.Commit()
-}
-
-// ImportAccounts applies multiple account routes in one atomic transaction.
-func (s *Store) ImportAccounts(items []Account) (int, error) {
-	cleaned := make([]Account, len(items))
-	for i, a := range items {
-		if err := normalizeAndValidateAccount(&a); err != nil {
-			return 0, err
-		}
-		cleaned[i] = a
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	nowMs := time.Now().UnixMilli()
-	anyChanged := false
-	for _, a := range cleaned {
-		changed, err := upsertAccountTx(tx, a, nowMs)
-		if err != nil {
-			return 0, err
-		}
-		if changed {
-			anyChanged = true
-		}
-	}
-	if anyChanged {
-		if err := rerouteSessionsTx(tx); err != nil {
-			return 0, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return len(cleaned), nil
 }
 
 func prepareAccountUpsert(q rowQueryer, a Account) (Account, bool, error) {
@@ -268,14 +232,11 @@ func prepareAccountUpsert(q rowQueryer, a Account) (Account, bool, error) {
 			if oldDisc == 0 {
 				return a, false, nil
 			}
-			if !a.LabelExplicit && (oldLabel != "" || a.Label == "") {
-				return a, false, nil
-			}
-			if oldDisc == 1 && oldLabel == a.Label {
+			if oldLabel != "" || a.Label == "" {
 				return a, false, nil
 			}
 		} else {
-			if a.Label == "" && !a.LabelExplicit {
+			if a.Label == "" {
 				a.Label = oldLabel
 			}
 			isUntouchedGlobalSeed := a.Provider == "*" && a.AccountKey == "*" && oldUpdated == 0
@@ -321,11 +282,30 @@ func upsertAccountTx(tx *sql.Tx, a Account, nowMs int64) (bool, error) {
 	return true, nil
 }
 
-func rerouteSessionsTx(tx *sql.Tx) error {
+func rerouteSessionsTx(tx *sql.Tx, external []Account) error {
 	accounts, err := loadAccounts(tx)
 	if err != nil {
 		return err
 	}
+	for _, ext := range external {
+		replaced := false
+		for i := range accounts {
+			if accounts[i].Provider == ext.Provider && accounts[i].AccountKey == ext.AccountKey {
+				if ext.Label == "" {
+					ext.Label = accounts[i].Label
+				}
+				accounts[i], replaced = ext, true
+				break
+			}
+		}
+		if !replaced {
+			accounts = append(accounts, ext)
+		}
+	}
+	return rerouteSessionsWithAccountsTx(tx, accounts, false)
+}
+
+func rerouteSessionsWithAccountsTx(tx *sql.Tx, accounts []Account, scopeOnly bool) error {
 	type pair struct{ provider, key, scope, domain, policy string }
 	rows, err := tx.Query(`SELECT DISTINCT provider, account_key, scope_hint, domain_hint, compile_policy FROM sessions`)
 	if err != nil {
@@ -351,10 +331,15 @@ func rerouteSessionsTx(tx *sql.Tx) error {
 	}
 	for _, p := range pairs {
 		r := ResolveAccounts(accounts, p.provider, p.key)
-		if r.Scope == p.scope && r.Domain == p.domain && r.CompilePolicy == p.policy {
+		if r.Scope == p.scope && (scopeOnly || (r.Domain == p.domain && r.CompilePolicy == p.policy)) {
 			continue
 		}
-		targets, err := tx.Query(`SELECT session_key FROM sessions WHERE provider=? AND account_key=? ORDER BY rev`, p.provider, p.key)
+		var targets *sql.Rows
+		if scopeOnly {
+			targets, err = tx.Query(`SELECT session_key FROM sessions WHERE provider=? AND account_key=? AND scope_hint<>? AND triage_state NOT IN ('local_only', 'skipped', 'purged_410') ORDER BY rev`, p.provider, p.key, r.Scope)
+		} else {
+			targets, err = tx.Query(`SELECT session_key FROM sessions WHERE provider=? AND account_key=? ORDER BY rev`, p.provider, p.key)
+		}
 		if err != nil {
 			return err
 		}
@@ -370,9 +355,14 @@ func rerouteSessionsTx(tx *sql.Tx) error {
 		targets.Close()
 		for _, k := range keys {
 			maxRev++
-			if _, err := tx.Exec(`UPDATE sessions SET scope_hint=?, domain_hint=?, compile_policy=?, rev=?, h8c_synced_at=CASE WHEN triage_state='promoted_h8c' THEN 0 ELSE h8c_synced_at END WHERE session_key=?`,
-				r.Scope, r.Domain, r.CompilePolicy, maxRev, k); err != nil {
-				return err
+			var uerr error
+			if scopeOnly {
+				_, uerr = tx.Exec(`UPDATE sessions SET scope_hint=?, rev=?, h8c_synced_at=CASE WHEN triage_state='promoted_h8c' THEN 0 ELSE h8c_synced_at END WHERE session_key=?`, r.Scope, maxRev, k)
+			} else {
+				_, uerr = tx.Exec(`UPDATE sessions SET scope_hint=?, domain_hint=?, compile_policy=?, rev=?, h8c_synced_at=CASE WHEN triage_state='promoted_h8c' AND scope_hint<>? THEN 0 ELSE h8c_synced_at END WHERE session_key=?`, r.Scope, r.Domain, r.CompilePolicy, maxRev, r.Scope, k)
+			}
+			if uerr != nil {
+				return uerr
 			}
 		}
 	}

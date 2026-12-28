@@ -23,7 +23,14 @@ func (s *Server) handlePutAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.store.UpsertAccount(acct); err != nil {
+	skipWrite := acct.Discovered && s.isInstallDisabled(r)
+	var err error
+	if skipWrite {
+		err = store.ValidateAccount(&acct)
+	} else {
+		_, err = s.store.UpsertAccount(acct, s.loadH8SWebAccounts()...)
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -32,10 +39,12 @@ func (s *Server) handlePutAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.notifyUI("accounts")
-	if !acct.Discovered {
-		s.notifyUI("sessions")
-		s.runBackgroundSweep()
+	if !skipWrite {
+		s.notifyUI("accounts")
+		if !acct.Discovered {
+			s.notifyUI("sessions")
+			s.runBackgroundSweep()
+		}
 	}
 	writeJSON(w, http.StatusOK, resolved)
 }
@@ -44,12 +53,13 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	provider := strings.TrimSpace(q.Get("provider"))
 	accountKey := strings.TrimSpace(q.Get("account_key"))
-	if err := s.store.DeleteAccount(provider, accountKey); err != nil {
+	if err := s.store.DeleteAccount(provider, accountKey, s.loadH8SWebAccounts()...); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.notifyUI("accounts")
 	s.notifyUI("sessions")
+	s.runBackgroundSweep()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

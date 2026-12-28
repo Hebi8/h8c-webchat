@@ -43,13 +43,15 @@ func TestFourTierRoutingAccountSwitchAndWatermark(t *testing.T) {
 		t.Fatalf("expected repeated discovery heartbeat under active writer to succeed without SQLITE_BUSY, changed=%v err=%v", changed2, err)
 	}
 
-	if _, err := db.ImportAccounts([]Account{
+	for _, acct := range []Account{
 		{Provider: "*", AccountKey: "*", Scope: "workspace:general", InjectMode: "auto", CompilePolicy: "compile"},
 		{Provider: "*", AccountKey: "u1", Domain: "life", InjectMode: "off", CompilePolicy: "compile"},
 		{Provider: "gemini", AccountKey: "*", Scope: "repo:Hebi8/hebi8-spine", Domain: "work", CompilePolicy: "archive_only"},
 		{Provider: "gemini", AccountKey: "priv", CompilePolicy: "archive_only"},
-	}); err != nil {
-		t.Fatalf("ImportAccounts: %v", err)
+	} {
+		if _, err := db.UpsertAccount(acct); err != nil {
+			t.Fatalf("UpsertAccount(%s,%s): %v", acct.Provider, acct.AccountKey, err)
+		}
 	}
 
 	_, changedExplicit, err := db.UpsertAccountChanged(Account{Provider: "gemini", AccountKey: "priv", CompilePolicy: "archive_only"})
@@ -96,6 +98,18 @@ func TestFourTierRoutingAccountSwitchAndWatermark(t *testing.T) {
 		t.Fatalf("stale edit overwrote newer watermark: %+v", got)
 	}
 
+	// Zero-timestamp stale overwrite with fewer messages must also be rejected.
+	zeroStale := conv
+	zeroStale.UpdatedAtMs = 0
+	zeroStale.Messages = []transcript.Message{{TurnKey: "1:u", Role: "user", Text: "zero stale"}}
+	if _, err := db.UpsertSession(zeroStale); err != nil {
+		t.Fatalf("zero-timestamp stale upsert: %v", err)
+	}
+	gotZero, err := db.GetMessages("gemini:c_task000000000001")
+	if err != nil || len(gotZero) != 2 || gotZero[0].Text == "zero stale" {
+		t.Fatalf("zero-timestamp stale edit overwrote newer session: %+v", gotZero)
+	}
+
 	// Switching an identical transcript to an archive_only account must re-route and advance rev.
 	conv.AccountKey = "priv"
 	conv.UpdatedAtMs = 3500
@@ -119,7 +133,7 @@ func TestFourTierRoutingAccountSwitchAndWatermark(t *testing.T) {
 		t.Fatalf("rerouted session after DeleteAccount = %+v, err=%v", sessAfterDel, err)
 	}
 
-	// Verify CountRunningSessions is not capped at 100 while ListRunningSessions stays bounded at 100.
+	// Verify ListRunningSessions stays bounded at 100.
 	for i := 0; i < 105; i++ {
 		if _, err := db.UpsertSession(transcript.Conversation{
 			Provider:    "gemini",
@@ -132,10 +146,6 @@ func TestFourTierRoutingAccountSwitchAndWatermark(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	totalRunning, err := db.CountRunningSessions()
-	if err != nil || totalRunning != 106 {
-		t.Fatalf("CountRunningSessions = %d, err=%v", totalRunning, err)
 	}
 	polledRunning, err := db.ListRunningSessions()
 	if err != nil || len(polledRunning) != 100 {

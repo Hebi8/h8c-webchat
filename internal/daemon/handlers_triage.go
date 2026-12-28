@@ -86,16 +86,17 @@ func (s *Server) promoteSessionLocked(ctx context.Context, sessionKey string, is
 		return res, h8c.ErrSocketUnavailable
 	}
 
+	project := resolveH8CProject(sess, route)
 	req := h8c.MapWebchatRequestWithAccount(
 		sess.Provider, sess.ConvID, sess.ParentKey, sess.Title, sess.Model,
-		resolveH8CProject(sess, route), sess.AccountKey,
+		project, sess.AccountKey,
 		sess.IsSpawned, sess.CreatedAtMs, sess.UpdatedAtMs, msgs,
 	)
 	pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	resp, err := s.h8c.IngestWebchat(pushCtx, req)
 	if errors.Is(err, h8c.ErrSessionPurged) {
-		if uerr := s.store.SetSessionTriage(sessionKey, store.TriagePurged410, canonicalKey, sess.H8CRev, sess.H8CSyncedAt, err.Error()); uerr != nil {
+		if uerr := s.store.SetSessionTriage(sessionKey, store.TriagePurged410, canonicalKey, "", sess.H8CRev, sess.H8CSyncedAt, err.Error()); uerr != nil {
 			return res, fmt.Errorf("persist purged_410 state: %w", uerr)
 		}
 		res.TriageState = store.TriagePurged410
@@ -110,8 +111,8 @@ func (s *Server) promoteSessionLocked(ctx context.Context, sessionKey string, is
 		return res, err
 	}
 
-	nowMs := time.Now().UnixMilli()
-	if uerr := s.store.SetSessionTriage(sessionKey, store.TriagePromoted, resp.Key, resp.Rev, nowMs, ""); uerr != nil {
+	syncedAt := max(time.Now().UnixMilli(), sess.UpdatedAtMs)
+	if uerr := s.store.SetSessionTriage(sessionKey, store.TriagePromoted, resp.Key, project, resp.Rev, syncedAt, ""); uerr != nil {
 		return res, fmt.Errorf("persist promoted_h8c state: %w", uerr)
 	}
 	res.TriageState = store.TriagePromoted
@@ -132,6 +133,13 @@ func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
+	effective, err := s.effectiveAccounts()
+	if err != nil {
+		return 0, err
+	}
+	if err := s.store.ReconcileEffectiveScopes(effective); err != nil {
+		return 0, err
+	}
 	cands, err := s.store.ListAutoPromotableCandidates()
 	if err != nil {
 		return 0, err
@@ -141,8 +149,8 @@ func (s *Server) SweepAutoPromotableSessions(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		route, rerr := s.resolveEffectiveRoute(sess.Provider, sess.AccountKey)
-		if rerr != nil || !store.ShouldAutoPromote(route, sess.TriageState) {
+		route := store.ResolveAccounts(effective, sess.Provider, sess.AccountKey)
+		if !store.ShouldAutoPromote(route, sess.TriageState) {
 			continue
 		}
 		unlock := s.lockKey("h8c:" + h8c.FormatWebchatKey(sess.Provider, sess.ConvID))
@@ -213,7 +221,7 @@ func (s *Server) handleTriageSessions(w http.ResponseWriter, r *http.Request) {
 				results = append(results, triageResultItem{SessionKey: key, Error: err.Error()})
 				continue
 			}
-			if err := s.store.SetSessionTriage(key, targetState, sess.H8CKey, sess.H8CRev, sess.H8CSyncedAt, ""); err != nil {
+			if err := s.store.SetSessionTriage(key, targetState, sess.H8CKey, "", sess.H8CRev, sess.H8CSyncedAt, ""); err != nil {
 				unlock()
 				results = append(results, triageResultItem{SessionKey: key, Error: err.Error()})
 				continue
@@ -348,7 +356,7 @@ func (s *Server) handleH8CForget(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hasLocal && s.isLocalH8CNodeWithStatus(statusRaw, node, raw) {
-		if uerr := s.store.SetSessionTriage(localSess.SessionKey, store.TriagePurged410, key, localSess.H8CRev, localSess.H8CSyncedAt, "forgotten via h8c"); uerr != nil {
+		if uerr := s.store.SetSessionTriage(localSess.SessionKey, store.TriagePurged410, key, "", localSess.H8CRev, localSess.H8CSyncedAt, "forgotten via h8c"); uerr != nil {
 			writeError(w, http.StatusInternalServerError, "update local purged_410 state: "+uerr.Error())
 			return
 		}

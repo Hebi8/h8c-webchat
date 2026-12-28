@@ -55,11 +55,6 @@ func (s *Store) ValidateSessionTokenExpiry(raw string) (time.Time, bool, error) 
 	return time.UnixMilli(expMs), true, nil
 }
 
-func (s *Store) ValidateSessionToken(raw string) (bool, error) {
-	_, ok, err := s.ValidateSessionTokenExpiry(raw)
-	return ok, err
-}
-
 func (s *Store) RevokeSessionToken(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

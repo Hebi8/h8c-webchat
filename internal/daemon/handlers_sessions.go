@@ -138,6 +138,10 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePendingSubsessions(w http.ResponseWriter, r *http.Request) {
+	if s.isInstallDisabled(r) {
+		writeJSON(w, http.StatusOK, []store.QueuedChild{})
+		return
+	}
 	q := r.URL.Query()
 	items, err := s.store.PendingChildren(q.Get("provider"), q.Get("account_key"), 50)
 	if err != nil {

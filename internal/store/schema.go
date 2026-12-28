@@ -132,8 +132,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 	tool_call_count INTEGER NOT NULL,
 	created_at_ms   INTEGER NOT NULL,
 	updated_at_ms   INTEGER NOT NULL,
-	projected_rev   INTEGER NOT NULL DEFAULT 0,
-	projected_path  TEXT NOT NULL DEFAULT '',
 	raw_hash        TEXT NOT NULL,
 	triage_state    TEXT NOT NULL DEFAULT 'pending_triage',
 	h8c_key         TEXT NOT NULL DEFAULT '',

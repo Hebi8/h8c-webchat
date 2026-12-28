@@ -291,6 +291,83 @@ func TestSafariExtPollLifecycleQueueShutdownAndStalledBody(t *testing.T) {
 		t.Fatalf("expected buffered claude pull event, got %+v", drainResp.Events)
 	}
 
+	// 2b. Aborting a parked long-poll while frames are buffered in client.send must preserve them (FIFO) for the next poll.
+	parkedClient := &wsClient{
+		send:      make(chan []byte, 4),
+		stopCh:    make(chan struct{}),
+		isPoll:    true,
+		token:     tok,
+		installID: "swci_safari_poll",
+		version:   "0.2.0",
+		browserID: "safari",
+	}
+	if _, parked, _, _, ok, _ := srv.ws.beginPoll(parkedClient, true, nil, nil, func() (time.Time, bool) {
+		return time.Time{}, true
+	}); !ok || !parked {
+		t.Fatalf("expected beginPoll to park client (ok=%v parked=%v)", ok, parked)
+	}
+	parkedClient.send <- []byte(`{"type":"pull","provider":"gemini"}`)
+	parkedClient.send <- []byte(`{"type":"pull","provider":"claude"}`)
+	srv.ws.abortPoll(parkedClient)
+
+	_, bodyPreserved := doJSON(t, client, "POST", base+"/api/v1/ext/poll", tok, safariOrigin, "", map[string]any{
+		"install_id": "swci_safari_poll",
+		"version":    "0.2.0",
+		"wait_ms":    0,
+	})
+	var preservedResp pollEventsResp
+	_ = json.Unmarshal(bodyPreserved, &preservedResp)
+	if len(preservedResp.Events) != 2 ||
+		preservedResp.Events[0]["type"] != "pull" || preservedResp.Events[0]["provider"] != "gemini" ||
+		preservedResp.Events[1]["type"] != "pull" || preservedResp.Events[1]["provider"] != "claude" {
+		t.Fatalf("expected aborted poll frames preserved in FIFO order, got %+v", preservedResp.Events)
+	}
+
+	// 2c. A stale poll's buffered unpair frame must NOT leak into a newly re-paired lease after clearPoll.
+	staleClient := &wsClient{
+		send:      make(chan []byte, 4),
+		stopCh:    make(chan struct{}),
+		isPoll:    true,
+		token:     tok,
+		installID: "swci_safari_poll",
+		version:   "0.2.0",
+		browserID: "safari",
+	}
+	if _, parked, _, _, ok, _ := srv.ws.beginPoll(staleClient, true, nil, nil, func() (time.Time, bool) {
+		return time.Time{}, true
+	}); !ok || !parked {
+		t.Fatalf("expected staleClient to park (ok=%v parked=%v)", ok, parked)
+	}
+	staleClient.send <- []byte(`{"type":"unpair"}`)
+	srv.ws.clearPoll("swci_safari_poll")
+	// Re-pair handshake supersedes staleClient across a new *pollState lease and must NOT inherit its unpair frame.
+	_, bodyRepair := doJSON(t, client, "POST", base+"/api/v1/ext/poll", tok, safariOrigin, "", map[string]any{
+		"install_id": "swci_safari_poll",
+		"version":    "0.2.0",
+		"handshake":  true,
+		"wait_ms":    0,
+	})
+	var repairResp pollEventsResp
+	_ = json.Unmarshal(bodyRepair, &repairResp)
+	for _, ev := range repairResp.Events {
+		if ev["type"] == "unpair" {
+			t.Fatalf("stale unpair leaked into handshake response across poll leases: %+v", repairResp.Events)
+		}
+	}
+	srv.ws.abortPoll(staleClient)
+	_, bodyAfterStale := doJSON(t, client, "POST", base+"/api/v1/ext/poll", tok, safariOrigin, "", map[string]any{
+		"install_id": "swci_safari_poll",
+		"version":    "0.2.0",
+		"wait_ms":    0,
+	})
+	var afterStaleResp pollEventsResp
+	_ = json.Unmarshal(bodyAfterStale, &afterStaleResp)
+	for _, ev := range afterStaleResp.Events {
+		if ev["type"] == "unpair" {
+			t.Fatalf("stale unpair frame leaked into new poll lease: %+v", afterStaleResp.Events)
+		}
+	}
+
 	// 3. Stalled Expect: 100-continue body must NEVER deadlock ShutdownAndWait.
 	hostPort := strings.TrimPrefix(base, "http://")
 	conn, err := net.DialTimeout("tcp", hostPort, 2*time.Second)
@@ -321,5 +398,60 @@ func TestSafariExtPollLifecycleQueueShutdownAndStalledBody(t *testing.T) {
 	case <-shutDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("ShutdownAndWait deadlocked on stalled Expect: 100-continue poll request body")
+	}
+}
+
+func TestDisabledInstallBlocksDiscoveredAccountAndPendingSubsessions(t *testing.T) {
+	base, _, db, _, tok := startTestDaemon(t, nil, nil)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	if res, body := doJSON(t, client, "POST", base+"/api/v1/ext/poll", tok, "safari-web-extension://A1B2C3D4-E5F6-4789-ABCD-0123456789AB", "", map[string]any{
+		"install_id": "swci_paused",
+		"version":    "0.2.0",
+		"handshake":  true,
+		"wait_ms":    0,
+	}); res.StatusCode != http.StatusOK {
+		t.Fatalf("handshake install status=%d body=%s", res.StatusCode, body)
+	}
+	if res, body := doJSON(t, client, "PUT", base+"/api/v1/browsers/installs", tok, base, "", map[string]any{
+		"install_id": "swci_paused",
+		"enabled":    false,
+	}); res.StatusCode != http.StatusOK {
+		t.Fatalf("disable install status=%d body=%s", res.StatusCode, body)
+	}
+
+	acctPayload, _ := json.Marshal(store.Account{Provider: "gemini", AccountKey: "gemini:paused_disc", Label: "Paused", Discovered: true})
+	acctReq, _ := http.NewRequest("PUT", base+"/api/v1/accounts", bytes.NewReader(acctPayload))
+	acctReq.Header.Set("Authorization", "Bearer "+tok)
+	acctReq.Header.Set("Content-Type", "application/json")
+	acctReq.Header.Set("X-Spine-Install-ID", "swci_paused")
+	acctRes, err := client.Do(acctReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acctRes.Body.Close()
+	if acctRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on disabled discovered account PUT, got %d", acctRes.StatusCode)
+	}
+	if accts, _ := db.ListAccounts(); len(accts) != 1 {
+		t.Fatalf("disabled discovered account PUT must not mutate web_accounts, got %+v", accts)
+	}
+	if _, err := db.UpsertSession(transcript.Conversation{
+		Provider: "gemini", ConvID: "c_parent_q", AccountKey: "gemini:acct1", Kind: "task", UpdatedAtMs: 1766000000000,
+		Messages: []transcript.Message{{TurnKey: "t1", Role: "user", Text: "parent"}}, ChildIDs: []string{"c_child_q"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendReq, _ := http.NewRequest("GET", base+"/api/v1/subsessions/pending?provider=gemini", nil)
+	pendReq.Header.Set("Authorization", "Bearer "+tok)
+	pendReq.Header.Set("X-Spine-Install-ID", "swci_paused")
+	pendRes, err := client.Do(pendReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendBody, _ := io.ReadAll(pendRes.Body)
+	pendRes.Body.Close()
+	if pendRes.StatusCode != http.StatusOK || strings.TrimSpace(string(pendBody)) != "[]" {
+		t.Fatalf("expected empty pending subsessions for disabled install, got %d %s", pendRes.StatusCode, pendBody)
 	}
 }

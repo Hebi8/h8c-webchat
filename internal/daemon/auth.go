@@ -131,115 +131,75 @@ func checkStaticPageRequest(r *http.Request) bool {
 	return true
 }
 
-type nonceBook struct {
+const maxTTLBookEntries = 64
+
+type ttlEntry[T any] struct {
+	val       T
+	expiresAt time.Time
+}
+
+type ttlBook[T any] struct {
 	mu      sync.Mutex
-	entries map[string]time.Time
+	prefix  string
+	ttl     time.Duration
+	entries map[string]ttlEntry[T]
 }
 
-func newNonceBook() *nonceBook {
-	return &nonceBook{entries: map[string]time.Time{}}
+func newTTLBook[T any](prefix string, ttl time.Duration) *ttlBook[T] {
+	return &ttlBook[T]{
+		prefix:  prefix,
+		ttl:     ttl,
+		entries: map[string]ttlEntry[T]{},
+	}
 }
 
-func (nb *nonceBook) Issue() string {
-	nb.mu.Lock()
-	defer nb.mu.Unlock()
+func (b *ttlBook[T]) Issue(val T) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
 	now := time.Now()
-	for k, exp := range nb.entries {
-		if !exp.After(now) {
-			delete(nb.entries, k)
+	for k, e := range b.entries {
+		if !e.expiresAt.After(now) {
+			delete(b.entries, k)
 		}
 	}
-	if len(nb.entries) >= 64 {
+	if len(b.entries) >= maxTTLBookEntries {
 		var oldestKey string
 		var oldestExp time.Time
-		for k, exp := range nb.entries {
-			if oldestKey == "" || exp.Before(oldestExp) {
-				oldestKey, oldestExp = k, exp
+		for k, e := range b.entries {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, e.expiresAt
 			}
 		}
 		if oldestKey != "" {
-			delete(nb.entries, oldestKey)
+			delete(b.entries, oldestKey)
 		}
 	}
-	n := "swcn_" + rand.Text() + rand.Text()
-	nb.entries[n] = now.Add(nonceTTL)
-	return n
+	tok := b.prefix + rand.Text() + rand.Text()
+	b.entries[tok] = ttlEntry[T]{val: val, expiresAt: now.Add(b.ttl)}
+	return tok
 }
 
-func (nb *nonceBook) Consume(nonce string) bool {
-	nonce = strings.TrimSpace(nonce)
-	if nonce == "" {
-		return false
+func (b *ttlBook[T]) Consume(tok string) (T, bool) {
+	var zero T
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return zero, false
 	}
-	nb.mu.Lock()
-	defer nb.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	exp, ok := nb.entries[nonce]
-	delete(nb.entries, nonce)
-	return ok && exp.After(time.Now())
+	e, ok := b.entries[tok]
+	delete(b.entries, tok)
+	if !ok || !e.expiresAt.After(time.Now()) {
+		return zero, false
+	}
+	return e.val, true
 }
 
 type pairTicket struct {
 	BrowserID    string
 	BrowserLabel string
-	ExpiresAt    time.Time
-}
-
-type pairTicketBook struct {
-	mu      sync.Mutex
-	entries map[string]pairTicket
-}
-
-func newPairTicketBook() *pairTicketBook {
-	return &pairTicketBook{entries: map[string]pairTicket{}}
-}
-
-func (pb *pairTicketBook) Issue(browserID, browserLabel string) string {
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
-
-	now := time.Now()
-	for k, entry := range pb.entries {
-		if !entry.ExpiresAt.After(now) {
-			delete(pb.entries, k)
-		}
-	}
-	if len(pb.entries) >= 64 {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, entry := range pb.entries {
-			if oldestKey == "" || entry.ExpiresAt.Before(oldestExp) {
-				oldestKey, oldestExp = k, entry.ExpiresAt
-			}
-		}
-		if oldestKey != "" {
-			delete(pb.entries, oldestKey)
-		}
-	}
-	tok := "swcp_" + rand.Text() + rand.Text()
-	pb.entries[tok] = pairTicket{
-		BrowserID:    strings.TrimSpace(browserID),
-		BrowserLabel: strings.TrimSpace(browserLabel),
-		ExpiresAt:    now.Add(pairTicketTTL),
-	}
-	return tok
-}
-
-func (pb *pairTicketBook) Consume(ticket string) (pairTicket, bool) {
-	ticket = strings.TrimSpace(ticket)
-	if ticket == "" {
-		return pairTicket{}, false
-	}
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
-
-	entry, ok := pb.entries[ticket]
-	delete(pb.entries, ticket)
-	if !ok || !entry.ExpiresAt.After(time.Now()) {
-		return pairTicket{}, false
-	}
-	return entry, true
 }
 
 func (s *Server) validTokenWithExpiry(raw string) (time.Time, bool) {

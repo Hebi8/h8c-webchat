@@ -43,12 +43,6 @@ func (s *Store) ListSessions(f SessionFilter) ([]Session, error) {
 	return s.listSessionsWith(s.db, f)
 }
 
-func (s *Store) CountRunningSessions() (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE status = 'running' AND is_spawned = 0`).Scan(&n)
-	return n, err
-}
-
 func (s *Store) ListRunningSessions() ([]RunningSession, error) {
 	rows, err := s.db.Query(`SELECT provider, account_key, conv_id
 		FROM sessions WHERE status = 'running' AND is_spawned = 0

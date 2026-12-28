@@ -35,7 +35,7 @@ The daemon binds strictly to `127.0.0.1:PORT` (default `127.0.0.1:17890`). Unmat
 | `GET /api/v1/h8c/status` | `guardAuth` | Proxies raw JSON from local `h8c` `GET /v1/status`. |
 | `POST /api/v1/h8c/forget` | `guardAuth` | Forwards `{node, key}` to `h8c` `POST /v1/sessions/forget`; marks matching local session `purged_410` if targeting the local `h8c` node. |
 | `GET /api/v1/accounts` | `guardAuth` | Lists local `web_accounts` merged in memory with optional `~/.config/hebi8-spine/config.json` `web_accounts` overrides. |
-| `PUT /api/v1/accounts` | `guardAuth` | Upserts an account route or discovered account; non-discovered updates trigger background `h8c` sweep. |
+| `PUT /api/v1/accounts` | `guardAuth` | Upserts an account route or discovered account; non-discovered updates trigger background `h8c` sweep. Disabled installs sending `discovered: true` receive a read-only resolved route without DB mutation. |
 | `DELETE /api/v1/accounts?provider=...&account_key=...` | `guardAuth` | Deletes a local account rule. |
 | `GET /api/v1/sync/state` | `guardAuth` | Returns `{cursors, running_keys, running_sessions, ws_clients, pending_subsessions}` and triggers a background `h8c` sweep. |
 | `PUT /api/v1/sync/cursors` | `guardAuth` | Upserts a `sync_cursors` row (monotonically advances `watermark_ms` unless `reset: true`). Disabled installs receive `{ok: true, paused: true}`. |
@@ -44,7 +44,7 @@ The daemon binds strictly to `127.0.0.1:PORT` (default `127.0.0.1:17890`). Unmat
 | `POST /api/v1/sessions` | `guardAuth` | Normalizes and upserts a `transcript.Conversation` (max 32 MiB), enqueues `children`, and immediately attempts auto-promotion to `h8c`. |
 | `POST /api/v1/sessions/triage` | `guardAuth` | Batch triage actions: `promote_h8c`, `retry_h8c`, `local_only`, `skip`, `pending_triage`. |
 | `GET /api/v1/session?key=...&tree=1` | `guardAuth` | Returns `{session, messages, children}` tree (default depth `2`; `tree=0` disables recursion). |
-| `GET /api/v1/subsessions/pending` | `guardAuth` | Returns up to 50 pending `subsession_queue` items filtered by `provider` and `account_key`. |
+| `GET /api/v1/subsessions/pending` | `guardAuth` | Returns up to 50 pending `subsession_queue` items filtered by `provider` and `account_key`. Disabled installs receive `[]`. |
 | `PUT /api/v1/subsessions/state` | `guardAuth` | Updates a queued child state to `pending`, `done`, or `not_found` and increments `attempts`. |
 
 ### Control Channel vs. Transcript Upload
@@ -69,7 +69,7 @@ The daemon binds strictly to `127.0.0.1:PORT` (default `127.0.0.1:17890`). Unmat
    - The ticket lives in the URL fragment (`#ticket=...`) so it is never sent in HTTP Referer headers.
    - `extension/content/pair_bridge.js` reads the fragment, sends `auto_pair` to the service worker, which calls `POST /api/v1/ext/pair/exchange` with `install_id` (`swci_*`) in the JSON body (no `X-Spine-Install-ID` request header), stores `{endpoint, token}` in `storage.local`, and scrubs the fragment via `history.replaceState`.
 3. **Workbench Session Tokens**: Local desktop clients exchange a 60s `swcn_` nonce or the static pairing token at `POST /api/v1/auth/exchange` for a 30-day `swcs_` session token (stored SHA-256 hashed in `session_tokens`).
-4. **Per-Install Pause & Revocation**: Authenticated extension API calls send `X-Spine-Install-ID` (and `POST /api/v1/ext/poll` accepts `install_id` in the JSON body or header). Paused installs (`enabled = 0`) are excluded from `pull` broadcasts and intercepted on capture/write/opening paths (`POST /api/v1/sessions`, `PUT /api/v1/sync/cursors`, `PUT /api/v1/subsessions/state` return `{ok: true, paused: true}`; non-preview `GET /api/v1/spine/open` returns `{xml: "", characters: 0, sections: {}, paused: true}`), while read/status endpoints remain reachable. Deleted installs (`revoked = 1`) are rejected with `401` on `guardAuth` HTTP endpoints and `{"type":"unpair"}` on WS/long-poll so offline unpairs cannot resurrect.
+4. **Per-Install Pause & Revocation**: Authenticated extension API calls send `X-Spine-Install-ID` (and `POST /api/v1/ext/poll` accepts `install_id` in the JSON body or header). Paused installs (`enabled = 0`) are excluded from `pull` broadcasts and intercepted on capture/write/opening paths (`POST /api/v1/sessions`, `PUT /api/v1/sync/cursors`, `PUT /api/v1/subsessions/state` return `{ok: true, paused: true}`; `PUT /api/v1/accounts` with `discovered: true` returns the resolved route without mutating `web_accounts`; `GET /api/v1/subsessions/pending` returns `[]`; non-preview `GET /api/v1/spine/open` returns `{xml: "", characters: 0, sections: {}, paused: true}`), while read/status endpoints remain reachable. Deleted installs (`revoked = 1`) are rejected with `401` on `guardAuth` HTTP endpoints and `{"type":"unpair"}` on WS/long-poll so offline unpairs cannot resurrect.
 
 ## 3. SQLite Schema (`webchat.db`) & State Machines
 
@@ -78,7 +78,7 @@ The daemon binds strictly to `127.0.0.1:PORT` (default `127.0.0.1:17890`). Unmat
 ### Tables
 
 - **`web_accounts`** `(provider, account_key)` PK: Route overrides (`label`, `scope`, `domain`, `inject_mode` in `''|'auto'|'manual'|'off'`, `compile_policy` in `''|'compile'|'archive_only'`, `discovered`, `updated_at_ms`). Seeded with wildcard fallback `('*', '*', scope='workspace:general', inject_mode='manual', compile_policy='compile')`.
-- **`sessions`** `session_key` (`<provider>:<conv_id>`) PK: Monotonic `rev`, `provider`, `conv_id`, `account_key`, `parent_key`, `is_spawned`, `kind` (`chat|task|scheduled|subagent`), `status`, `title`, `model`, `scope_hint`, `domain_hint`, `compile_policy`, `message_count`, `tool_call_count`, `created_at_ms`, `updated_at_ms`, `projected_rev`, `projected_path`, `raw_hash`, plus triage/h8c sync metadata (`triage_state`, `h8c_key`, `h8c_rev`, `h8c_synced_at`, `h8c_last_error`).
+- **`sessions`** `session_key` (`<provider>:<conv_id>`) PK: Monotonic `rev`, `provider`, `conv_id`, `account_key`, `parent_key`, `is_spawned`, `kind` (`chat|task|scheduled|subagent`), `status`, `title`, `model`, `scope_hint`, `domain_hint`, `compile_policy`, `message_count`, `tool_call_count`, `created_at_ms`, `updated_at_ms`, `raw_hash`, plus triage/h8c sync metadata (`triage_state`, `h8c_key`, `h8c_rev`, `h8c_synced_at`, `h8c_last_error`).
 - **`messages`** `id` PK + `UNIQUE(session_key, turn_key)` + `UNIQUE(session_key, seq)`: Sanitized turns (`role` in `user|assistant|system|tool`, `is_approval_echo`, `text`, `thinking`, `calls_json`, `artifacts_json`, `model`, `created_at_ms`, `sidechain`). Indexed by **`messages_fts`** (`fts5` trigram index on `text`, `thinking` via insert/delete/update triggers).
 - **`subsession_queue`** `(provider, child_id)` PK: Tracks child/subagent IDs discovered in parent transcripts (`parent_key`, `account_key`, `state` in `pending|done|not_found`, `attempts`, `updated_at_ms`).
 - **`sync_cursors`** `(provider, account_key, stream)` PK: Incremental sync watermark (`watermark_ms`), rate-limit/challenge backoff (`cooldown_until_ms`), `status` (`idle`, `syncing`, or error code), `last_error`, `updated_at_ms`.
@@ -103,11 +103,11 @@ Sessions transition across five `triage_state` values:
 - **Canonical Key (`FormatWebchatKey`)**: `webchat:<escaped_provider>:<escaped_conv_id>` matching `^webchat:[A-Za-z0-9._:-]{1,248}$`. Characters outside `[A-Za-z0-9.:-]` are injectively hex-escaped (`_xx`), `..` and leading/trailing `.` are escaped as `_2e`, and keys over 248 bytes after `webchat:` are truncated with a 16-hex SHA-256 suffix.
 - **Ingestion (`POST /v1/sessions/webchat`)**:
   - `mode`: `"snapshot"`
-  - `key`: `CanonicalWebchatKey(provider, convID)`
+  - `key`: `FormatWebchatKey(provider, convID)`
   - `agent`: `"webchat:<provider>"`, `app`: `<provider>`
   - `project`: resolved route `scope` (or `session.ScopeHint`, fallback `"workspace:general"`)
   - `project_path`: plain `account_key` (aligned with `hebi8-spine` web lens resolution)
-  - `parent`: `CanonicalWebchatKey(parentProvider, parentConvID)` when `parent_key` is present and distinct from `key`
+  - `parent`: `FormatWebchatKey(parentProvider, parentConvID)` when `parent_key` is present and distinct from `key`
   - `spawned`: `true` when `is_spawned` or `parent != ""`
   - `messages`: ordered array of `{seq, turn_key, role, text, thinking, calls, artifacts, sidechain, model, kind, time}` (`is_approval_echo` maps to `kind: "meta"`).
   - HTTP `410 Gone` maps to `ErrSessionPurged` and transitions the local session to `purged_410`.

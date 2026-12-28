@@ -18,11 +18,6 @@ import (
 //go:embed manifest.json icons/* background/*.js background/*.mjs background/fetchers/*.mjs background/parsers/*.mjs content/*.js popup/*
 var embeddedFS embed.FS
 
-// FS returns the embedded runtime files of the WebChat browser extension (excluding test files).
-func FS() fs.FS {
-	return embeddedFS
-}
-
 // NormalizeManifestVersion converts a SemVer tag (e.g. "v0.2.0-rc.1") into a Chrome/Safari
 // manifest-compatible numeric version string (e.g. "0.2.0"). Returns "" if invalid.
 func NormalizeManifestVersion(raw string) string {
@@ -93,6 +88,21 @@ func patchManifestVersion(raw []byte, ver string) []byte {
 // effective binary version, returning true if any file or directory changed on disk.
 func SyncManagedDir(dest string) (bool, error) {
 	return SyncManagedDirWithVersion(dest, ManifestVersion())
+}
+
+// SyncManagedDirs syncs the primary managed extension directory and, when legacy differs
+// and already contains a manifest.json, best-effort syncs the legacy directory too.
+func SyncManagedDirs(primary, legacy string) (bool, error) {
+	changed, err := SyncManagedDir(primary)
+	if err != nil {
+		return changed, err
+	}
+	if legacy != "" && filepath.Clean(legacy) != filepath.Clean(primary) {
+		if _, statErr := os.Stat(filepath.Join(legacy, "manifest.json")); statErr == nil {
+			_, _ = SyncManagedDir(legacy)
+		}
+	}
+	return changed, nil
 }
 
 // verifyManagedTargetDir refuses to write or prune inside a non-empty directory that

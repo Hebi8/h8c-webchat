@@ -4,36 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Hebi8/h8c-webchat/internal/h8c/h8ctest"
 	"github.com/Hebi8/h8c-webchat/internal/transcript"
 )
-
-func startFakeH8C(t *testing.T, h http.Handler) string {
-	t.Helper()
-	// Short temp dir keeps Unix socket path < 104 bytes on macOS/Linux.
-	dir, err := os.MkdirTemp("", "h8c-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "control.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: h}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
-	return sock
-}
 
 func TestClientEndpointsAndErrors(t *testing.T) {
 	ctx := context.Background()
@@ -72,7 +50,7 @@ func TestClientEndpointsAndErrors(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(WebchatResponse{OK: true, NodeID: "n1", Key: gotIngest.Key, Rev: 7, Count: len(gotIngest.Messages), Changed: true})
 	})
 
-	c := NewClient(startFakeH8C(t, mux))
+	c := NewClient(h8ctest.StartServer(t, mux))
 	if !c.Ping(ctx) {
 		t.Fatal("expected Ping=true on active fake h8c socket")
 	}
@@ -86,7 +64,7 @@ func TestClientEndpointsAndErrors(t *testing.T) {
 		t.Fatalf("unexpected forget query: %s", gotForget)
 	}
 
-	req := MapWebchatRequest("gemini", "conv 1..2", "gemini:parent1", "Title", "gemini-2.5", "proj", false, 1000, 2000, []transcript.Message{
+	req := MapWebchatRequestWithAccount("gemini", "conv 1..2", "gemini:parent1", "Title", "gemini-2.5", "proj", "", false, 1000, 2000, []transcript.Message{
 		{TurnKey: "t1", Seq: 1, Role: "user", Text: "hi", CreatedAtMs: 1000},
 	})
 	resp, err := c.IngestWebchat(ctx, req)

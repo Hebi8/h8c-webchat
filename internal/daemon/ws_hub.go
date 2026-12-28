@@ -25,10 +25,23 @@ type wsClient struct {
 	browserID    string
 	browserLabel string
 	disabled     atomic.Bool
+	pollLease    *pollState
 	send         chan []byte
 	stopOnce     sync.Once
 	stopCh       chan struct{}
 	stopReason   atomic.Int32 // 0=normal closing, 1=expired/revoked (1008 PolicyViolation)
+}
+
+func drainSend(ch chan []byte) [][]byte {
+	var out [][]byte
+	for {
+		select {
+		case msg := <-ch:
+			out = append(out, msg)
+		default:
+			return out
+		}
+	}
 }
 
 type pollState struct {
@@ -192,6 +205,7 @@ func (h *wsHub) beginPoll(
 		ps = &pollState{installID: c.installID}
 		h.polls[c.installID] = ps
 	}
+	c.pollLease = ps
 
 	disabled := c.disabled.Load()
 	metaChanged := !existed ||
@@ -209,6 +223,18 @@ func (h *wsHub) beginPoll(
 	ps.expiresAt = pollLeaseExpiry(now, exp)
 	statusChanged = !wasOnline || metaChanged
 
+	for existing := range h.clients {
+		if existing.isPoll && existing.installID == c.installID {
+			delete(h.clients, existing)
+			superseded = append(superseded, existing)
+			if existing.pollLease == ps {
+				for _, msg := range drainSend(existing.send) {
+					h.enqueuePollLocked(ps, msg)
+				}
+			}
+		}
+	}
+
 	if !wasOnline && len(prepend) == 0 && len(reacquireFrame) > 0 {
 		prepend = [][]byte{reacquireFrame}
 	}
@@ -221,12 +247,6 @@ func (h *wsHub) beginPoll(
 	}
 
 	if len(events) == 0 && wait {
-		for existing := range h.clients {
-			if existing.isPoll && existing.installID == c.installID {
-				delete(h.clients, existing)
-				superseded = append(superseded, existing)
-			}
-		}
 		h.clients[c] = struct{}{}
 		parked = true
 	}
@@ -238,32 +258,38 @@ func (h *wsHub) beginPoll(
 	return events, parked, exp, statusChanged, true, false
 }
 
-func (h *wsHub) finishPoll(c *wsClient) [][]byte {
+func (h *wsHub) endPoll(c *wsClient, requeue bool) [][]byte {
 	h.mu.Lock()
 	delete(h.clients, c)
+	var extra [][]byte
+	if !requeue {
+		extra = drainSend(c.send)
+	}
 	if !h.closed && c.installID != "" {
-		if ps, ok := h.polls[c.installID]; ok {
-			now := time.Now()
-			if !ps.tokenExp.IsZero() && !ps.tokenExp.After(now) {
+		if ps, ok := h.polls[c.installID]; ok && ps == c.pollLease {
+			if now := time.Now(); !ps.tokenExp.IsZero() && !ps.tokenExp.After(now) {
 				delete(h.polls, c.installID)
 			} else {
 				ps.expiresAt = pollLeaseExpiry(now, ps.tokenExp)
+				if requeue {
+					if buf := drainSend(c.send); len(buf) > 0 {
+						merged := append(buf, ps.queue...)
+						if len(merged) > pollMaxQueuePerInst {
+							merged = merged[len(merged)-pollMaxQueuePerInst:]
+						}
+						ps.queue = merged
+					}
+				}
 			}
 		}
 	}
 	h.mu.Unlock()
 	c.stop(0)
-
-	var extra [][]byte
-	for {
-		select {
-		case msg := <-c.send:
-			extra = append(extra, msg)
-		default:
-			return extra
-		}
-	}
+	return extra
 }
+
+func (h *wsHub) abortPoll(c *wsClient)           { h.endPoll(c, true) }
+func (h *wsHub) finishPoll(c *wsClient) [][]byte { return h.endPoll(c, false) }
 
 func (h *wsHub) clearPoll(installID string) bool {
 	installID = strings.TrimSpace(installID)
