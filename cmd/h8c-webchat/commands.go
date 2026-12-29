@@ -27,9 +27,22 @@ import (
 
 var (
 	browserDiscoverFn = browsers.Discover
+	safariDiscoverFn  = browsers.DiscoverSafariExtension
 	browserOpener     = defaultOpenBrowserURL
+	safariHostOpener  = defaultOpenSafariHost
 	extRevealer       = defaultRevealPath
 )
+
+func defaultOpenSafariHost(ctx context.Context, info browsers.SafariExtensionInfo) error {
+	if runtime.GOOS != "darwin" || !info.Installed {
+		return nil
+	}
+	_ = browsers.SyncSafariExtensionRegistration(ctx, info, nil)
+	if strings.TrimSpace(info.HostAppPath) == "" {
+		return nil
+	}
+	return exec.CommandContext(ctx, "open", info.HostAppPath).Run()
+}
 
 func defaultRevealPath(ctx context.Context, target string) error {
 	if runtime.GOOS == "darwin" {
@@ -148,17 +161,18 @@ func syncExtensionDirs(paths config.Paths) error {
 }
 
 type statusReport struct {
-	OK                  bool                        `json:"ok"`
-	Service             string                      `json:"service"`
-	Version             string                      `json:"version"`
-	Listen              string                      `json:"listen"`
-	DaemonRunning       bool                        `json:"daemon_running"`
-	H8COnline           bool                        `json:"h8c_online"`
-	ExtensionWSClients  int                         `json:"extension_ws_clients"`
-	ManagedExtensionDir string                      `json:"managed_extension_dir"`
-	Browsers            []browsers.Browser          `json:"browsers"`
-	Installs            []daemon.BrowserInstallView `json:"installs"`
-	Cursors             []store.SyncCursor          `json:"cursors"`
+	OK                  bool                          `json:"ok"`
+	Service             string                        `json:"service"`
+	Version             string                        `json:"version"`
+	Listen              string                        `json:"listen"`
+	DaemonRunning       bool                          `json:"daemon_running"`
+	H8COnline           bool                          `json:"h8c_online"`
+	ExtensionWSClients  int                           `json:"extension_ws_clients"`
+	ManagedExtensionDir string                        `json:"managed_extension_dir"`
+	Browsers            []browsers.Browser            `json:"browsers"`
+	Installs            []daemon.BrowserInstallView   `json:"installs"`
+	Cursors             []store.SyncCursor            `json:"cursors"`
+	SafariExtension     *browsers.SafariExtensionInfo `json:"safari_extension,omitempty"`
 }
 
 func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
@@ -199,9 +213,10 @@ func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 		}
 		if tok := readExistingToken(paths.TokenFile); tok != "" {
 			var bResp struct {
-				ManagedExtensionDir string                      `json:"managed_extension_dir"`
-				Browsers            []browsers.Browser          `json:"browsers"`
-				Installs            []daemon.BrowserInstallView `json:"installs"`
+				ManagedExtensionDir string                        `json:"managed_extension_dir"`
+				Browsers            []browsers.Browser            `json:"browsers"`
+				Installs            []daemon.BrowserInstallView   `json:"installs"`
+				SafariExtension     *browsers.SafariExtensionInfo `json:"safari_extension,omitempty"`
 			}
 			if callLocalDaemon(ctx, cleanAddr, tok, http.MethodGet, "browsers", nil, &bResp, 2*time.Second) == nil {
 				fetchedLiveBrowsers = true
@@ -213,6 +228,9 @@ func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 				}
 				if bResp.Installs != nil {
 					report.Installs = bResp.Installs
+				}
+				if bResp.SafariExtension != nil && bResp.SafariExtension.Supported {
+					report.SafariExtension = bResp.SafariExtension
 				}
 			}
 			var sResp struct {
@@ -232,6 +250,9 @@ func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 	if !fetchedLiveBrowsers {
 		if detected := browserDiscoverFn(); detected != nil {
 			report.Browsers = detected
+		}
+		if safariInfo := safariDiscoverFn(); safariInfo.Supported {
+			report.SafariExtension = &safariInfo
 		}
 	}
 
@@ -284,6 +305,13 @@ func cmdStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 	fmt.Fprintf(stdout, "H8C:       online=%v\n", report.H8COnline)
 	fmt.Fprintf(stdout, "Extension: %s (browsers=%d, paired=%d, cursors=%d)\n",
 		report.ManagedExtensionDir, len(report.Browsers), len(report.Installs), len(report.Cursors))
+	if report.SafariExtension != nil && report.SafariExtension.Supported {
+		if report.SafariExtension.Installed {
+			fmt.Fprintf(stdout, "Safari:    installed (%s, version=%s)\n", report.SafariExtension.HostAppPath, report.SafariExtension.Version)
+		} else {
+			fmt.Fprintln(stdout, "Safari:    not installed")
+		}
+	}
 	return nil
 }
 
@@ -358,10 +386,11 @@ func cmdPair(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 
 	var resp struct {
-		OK                  bool   `json:"ok"`
-		BrowserID           string `json:"browser_id"`
-		PairURL             string `json:"pair_url"`
-		ManagedExtensionDir string `json:"managed_extension_dir"`
+		OK                  bool                          `json:"ok"`
+		BrowserID           string                        `json:"browser_id"`
+		PairURL             string                        `json:"pair_url"`
+		ManagedExtensionDir string                        `json:"managed_extension_dir"`
+		SafariExtension     *browsers.SafariExtensionInfo `json:"safari_extension,omitempty"`
 	}
 	if err := callLocalDaemon(ctx, cleanAddr, token, http.MethodPost, "browsers/action", map[string]any{
 		"browser_id": targetBrowser,
@@ -377,19 +406,36 @@ func cmdPair(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		resp.BrowserID = targetBrowser
 	}
 
+	var safariInfo *browsers.SafariExtensionInfo
+	if targetBrowser == "safari" {
+		if resp.SafariExtension != nil {
+			safariInfo = resp.SafariExtension
+		} else {
+			discovered := safariDiscoverFn()
+			safariInfo = &discovered
+		}
+	}
+
 	if !*noOpen {
 		if err := browserOpener(ctx, appPath, resp.PairURL); err != nil {
 			return fmt.Errorf("open browser for pairing: %w", err)
 		}
+		if targetBrowser == "safari" && runtime.GOOS == "darwin" && safariInfo != nil && safariInfo.Installed && safariHostOpener != nil {
+			_ = safariHostOpener(ctx, *safariInfo)
+		}
 	}
 
 	if *asJSON {
-		return writeJSON(stdout, map[string]any{
+		out := map[string]any{
 			"ok":                    true,
 			"browser_id":            resp.BrowserID,
 			"pair_url":              resp.PairURL,
 			"managed_extension_dir": resp.ManagedExtensionDir,
-		})
+		}
+		if targetBrowser == "safari" && safariInfo != nil && safariInfo.Supported {
+			out["safari_extension"] = safariInfo
+		}
+		return writeJSON(stdout, out)
 	}
 	fmt.Fprintf(stdout, "Browser:       %s\nExtension dir: %s\nPair URL:      %s\n",
 		resp.BrowserID, resp.ManagedExtensionDir, resp.PairURL)

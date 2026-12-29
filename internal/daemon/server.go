@@ -27,6 +27,7 @@ type Config struct {
 	H8C             *h8c.Client
 	PairingToken    string
 	BrowserDiscover func() []browsers.Browser
+	SafariDiscover  func() browsers.SafariExtensionInfo
 	OpenCommand     func(ctx context.Context, name string, args ...string) error
 }
 
@@ -38,6 +39,7 @@ type Server struct {
 	h8c             *h8c.Client
 	pairingToken    string
 	browserDiscover func() []browsers.Browser
+	safariDiscover  func() browsers.SafariExtensionInfo
 	openCmd         func(ctx context.Context, name string, args ...string) error
 	reloadedMu      sync.Mutex
 	reloadedOnce    map[string]bool
@@ -83,6 +85,10 @@ func NewServer(cfg Config) (*Server, error) {
 	if discoverFn == nil {
 		discoverFn = browsers.Discover
 	}
+	safariDiscoverFn := cfg.SafariDiscover
+	if safariDiscoverFn == nil {
+		safariDiscoverFn = browsers.DiscoverSafariExtension
+	}
 	openCmd := cfg.OpenCommand
 	if openCmd == nil {
 		openCmd = defaultOpenCmd
@@ -99,6 +105,7 @@ func NewServer(cfg Config) (*Server, error) {
 		h8c:             h8cClient,
 		pairingToken:    strings.TrimSpace(cfg.PairingToken),
 		browserDiscover: discoverFn,
+		safariDiscover:  safariDiscoverFn,
 		openCmd:         openCmd,
 		reloadedOnce:    map[string]bool{},
 		sessionLocks:    map[string]*sync.Mutex{},

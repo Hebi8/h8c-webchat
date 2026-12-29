@@ -41,6 +41,30 @@ func (s *Server) isInstallEnabledByID(installID string) bool {
 	return err != nil || enabled
 }
 
+func (s *Server) hasOnlineBrowserInstall(browserID string) bool {
+	online := s.ws.onlineInstalls()
+	if len(online) == 0 {
+		return false
+	}
+	for _, live := range online {
+		if strings.EqualFold(live.BrowserID, browserID) {
+			return true
+		}
+	}
+	installs, err := s.store.ListExtensionInstalls()
+	if err != nil {
+		return false
+	}
+	for _, inst := range installs {
+		if strings.EqualFold(inst.BrowserID, browserID) {
+			if _, ok := online[inst.InstallID]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListBrowsers(w http.ResponseWriter, _ *http.Request) {
 	detected := s.browserDiscover()
 	if detected == nil {
@@ -76,6 +100,7 @@ func (s *Server) handleListBrowsers(w http.ResponseWriter, _ *http.Request) {
 		"bundled_version":       bundledVer,
 		"browsers":              detected,
 		"installs":              views,
+		"safari_extension":      s.safariDiscover(),
 	})
 }
 
@@ -148,6 +173,15 @@ func (s *Server) handleBrowserAction(w http.ResponseWriter, r *http.Request) {
 		pairURL := fmt.Sprintf("%s/ext/pair?browser=%s&exp=%d#ticket=%s",
 			s.BaseURL(), url.QueryEscape(browserID), expMs, url.QueryEscape(ticket))
 
+		var safariInfo *browsers.SafariExtensionInfo
+		if browserID == "safari" {
+			info := s.safariDiscover()
+			safariInfo = &info
+			if !req.NoOpen && runtime.GOOS == "darwin" && s.openCmd != nil && info.Installed {
+				_ = browsers.SyncSafariExtensionRegistration(r.Context(), info, s.openCmd)
+			}
+		}
+
 		if !req.NoOpen && s.openCmd != nil {
 			var openErr error
 			if runtime.GOOS == "darwin" {
@@ -163,15 +197,23 @@ func (s *Server) handleBrowserAction(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "launch browser: "+openErr.Error())
 				return
 			}
+			if safariInfo != nil && runtime.GOOS == "darwin" && safariInfo.Installed &&
+				!s.hasOnlineBrowserInstall("safari") && strings.TrimSpace(safariInfo.HostAppPath) != "" {
+				_ = s.openCmd(r.Context(), "open", safariInfo.HostAppPath)
+			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"ok":                    true,
 			"browser_id":            browserID,
 			"browser_label":         browserLabel,
 			"pair_url":              pairURL,
 			"managed_extension_dir": managedDir,
 			"expires_in_sec":        int(pairTicketTTL.Seconds()),
-		})
+		}
+		if safariInfo != nil {
+			resp["safari_extension"] = *safariInfo
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported browser action %q (expected reveal_ext or pair)", action))

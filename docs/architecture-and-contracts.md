@@ -25,8 +25,8 @@ The daemon binds strictly to `127.0.0.1:PORT` (default `127.0.0.1:17890`). Unmat
 | `GET /ext/pair` | `checkStaticPageRequest` | Loopback HTML landing page for one-click pairing (`#ticket=swcp_*`), CSP-hardened with `no-store`. |
 | `POST /api/v1/ext/pair/exchange` | `guardOrigin` | Exchanges a 180s single-use `swcp_` ticket + `install_id` for `{endpoint, token, install_id, browser_id, browser_label, enabled}`. |
 | `POST /api/v1/ext/poll` | `guardOrigin` + bearer auth | HTTP long-poll control transport (max `wait_ms = 25000`, 90s presence lease) returning `{"events":[...]}` for Safari MV3 (used directly) and WebSocket-fallback clients; shares `wsHub` presence and event queues. |
-| `GET /api/v1/browsers` | `guardAuth` | Returns `{managed_extension_dir, bundled_version, browsers, installs}` with live `online` and `needs_reload` flags. |
-| `POST /api/v1/browsers/action` | `guardAuth` | Executes `reveal_ext` (syncs unpacked dir, optionally reveals in Finder/xdg-open) or `pair` (issues `swcp_` ticket & `pair_url`, optionally launches browser). |
+| `GET /api/v1/browsers` | `guardAuth` | Returns `{managed_extension_dir, bundled_version, browsers, installs, safari_extension}` with live `online`/`needs_reload` flags and zero-TCC `H8CWebChat.app` `.appex` status. |
+| `POST /api/v1/browsers/action` | `guardAuth` | Executes `reveal_ext` (syncs unpacked dir, optionally reveals in Finder/xdg-open) or `pair` (issues `swcp_` ticket & `pair_url`, optionally launches browser; for `browser_id: "safari"` returns `safari_extension`, best-effort syncs `lsregister -f` + `pluginkit -a`, and opens `H8CWebChat.app` when no Safari extension is online). |
 | `PUT /api/v1/browsers/installs` | `guardAuth` | Updates `enabled` or `browser_label` for an `install_id`; pushes `install_state` over WS/long-poll. |
 | `DELETE /api/v1/browsers/installs?install_id=...` | `guardAuth` | Marks `install_id` revoked in `extension_installs` and pushes `{"type":"unpair"}` to active clients. |
 | `POST /api/v1/browsers/reload` | `guardAuth` | Re-syncs managed extension dir and sends `{"type":"reload_extension"}` to one or all extension installs. |
@@ -131,3 +131,23 @@ Sessions transition across five `triage_state` values:
   - **ChatGPT** (`chatgpt.mjs`): Reads `/api/auth/session` access token in the browser context, paginates `/backend-api/conversations` with 1-row overlap to avoid offset drift, and parses message trees from `/backend-api/conversation/<id>`.
   - **Claude** (`claude.mjs`): Enumerates chat-capable organizations via `/api/organizations` (`history` for primary org, `history:<org_uuid>` for additional orgs), paginates `/chat_conversations`, and parses message trees with `?tree=True&rendering_mode=messages&render_all_tools=true`.
 - **Watermark & Backoff (`sync_scheduler.mjs`, `limiter.mjs`, `watermark.mjs`)**: Tracks safe per-stream watermarks (holding back if a `not_found` gap occurs), re-reads active `running` sessions even when older than the watermark, and applies per-site cooldowns on rate-limit, auth, or challenge errors (`waiting_cf_clearance`, `challenge`, `rate_limited`, etc.) without leaking browser credentials to the daemon.
+
+## 7. macOS Safari Extension Host (`H8CWebChat.app`)
+
+`Hebi8/h8c-webchat` distributes its Safari Web Extension as a standalone, headless, Developer-ID-signed, notarized macOS bundle archived as `H8CWebChat-<TAG>-darwin-<GOARCH>.zip` (built via `scripts/package-macos-safari-app.sh` and included in GitHub Releases `checksums.txt`):
+
+- **Top-level bundle**: `H8CWebChat.app` (packed via `ditto --noqtn --norsrc --noextattr -c -k --keepParent` to avoid AppleDouble `._*` entries that break code signatures on standard zip extraction).
+- **Host `Info.plist`**:
+  - `CFBundleIdentifier`: `io.github.hebi8.h8c-webchat.app`
+  - `CFBundleDisplayName` / `CFBundleName`: `H8C WebChat`
+  - `CFBundleExecutable`: `H8CWebChat` (lightweight native Swift binary compiled via `xcrun swiftc` calling `SFSafariApplication.showPreferencesForExtension(withIdentifier: "io.github.hebi8.h8c-webchat.app.Extension")` with a 5s timeout)
+  - `CFBundleShortVersionString` / `CFBundleVersion`: numeric `X.Y.Z` stripped of leading `v` and pre-release/build suffixes
+  - `H8CReleaseVersion`: exact release tag string (e.g. `v0.1.2-rc.1`, `v0.1.2`, or `devel`) for accurate pre-release comparison by `Spine.app`
+  - `LSMinimumSystemVersion`: `13.0`, `LSUIElement`: `true` (no Dock icon or window), `NSHighResolutionCapable`: `true`
+- **Embedded extension**: `H8CWebChat.app/Contents/PlugIns/H8CWebChatExtension.appex`
+  - `CFBundleIdentifier`: `io.github.hebi8.h8c-webchat.app.Extension`
+  - `CFBundleDisplayName`: `H8C WebChat Bridge`
+  - Signed inside-out with `com.apple.security.app-sandbox` and `com.apple.security.network.client` entitlements and hardened runtime.
+- **Discovery & Pairing Contract (`safari_extension`)**:
+  - `browsers.DiscoverSafariExtension()` scans `~/Applications` then `/Applications` reading only `H8CWebChat.app/Contents/Info.plist` and `Contents/PlugIns/*.appex/Contents/Info.plist` (zero TCC), exposing `{supported, installed, host_app_path?, appex_path?, bundle_id?, version?}` on `GET /api/v1/browsers`, `POST /api/v1/browsers/action` (`browser_id: "safari"`), `h8c-webchat status --json`, and `h8c-webchat pair --browser safari --json`.
+  - When pairing Safari with opening enabled on macOS and `H8CWebChat.app` is installed, both the daemon and CLI best-effort register the bundle via `lsregister -f` and `pluginkit -a` and launch `H8CWebChat.app` (in the daemon, only when no Safari extension install is currently online) to open Safari's Extensions preferences alongside `/ext/pair`.

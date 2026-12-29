@@ -1,15 +1,18 @@
-.PHONY: check check-privacy check-test-health check-attribution fmt vet build test test-go test-ext
+.PHONY: check check-privacy check-test-health check-scripts check-attribution fmt vet build test test-go test-ext
 
 GO ?= go
 NODE ?= node
 
-check: check-privacy check-test-health fmt vet build test-go test-ext
+check: check-privacy check-test-health check-scripts fmt vet build test-go test-ext
 
 check-privacy:
 	bash scripts/check-privacy.sh
 
 check-test-health:
 	bash scripts/check-test-health.sh
+
+check-scripts:
+	bash -n scripts/*.sh
 
 check-attribution:
 	python3 scripts/check-attribution.py

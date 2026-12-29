@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -237,5 +238,177 @@ func TestCLIStatusPairPullAndForeignPortGuard(t *testing.T) {
 	}
 	if leakedAuth != "" {
 		t.Fatalf("pairing token leaked to foreign service: %q", leakedAuth)
+	}
+}
+
+func TestCLISafariStatusAndPair(t *testing.T) {
+	setupCLITestEnv(t)
+
+	installedInfo := browsers.SafariExtensionInfo{
+		Supported:   true,
+		Installed:   true,
+		HostAppPath: "/Users/alice/Applications/H8CWebChat.app",
+		AppexPath:   "/Users/alice/Applications/H8CWebChat.app/Contents/PlugIns/H8CWebChatExtension.appex",
+		BundleID:    browsers.SafariExtensionBundleID,
+		Version:     "v0.1.2-rc.1",
+	}
+
+	origBrowserDiscover := browserDiscoverFn
+	origSafariDiscover := safariDiscoverFn
+	origBrowserOpener := browserOpener
+	origSafariHostOpener := safariHostOpener
+	t.Cleanup(func() {
+		browserDiscoverFn = origBrowserDiscover
+		safariDiscoverFn = origSafariDiscover
+		browserOpener = origBrowserOpener
+		safariHostOpener = origSafariHostOpener
+	})
+
+	browserDiscoverFn = func() []browsers.Browser {
+		return []browsers.Browser{
+			{ID: "safari", Name: "Safari", Engine: "safari", BundleID: "com.apple.Safari", AppPath: "/Applications/Safari.app"},
+			{ID: "chrome", Name: "Google Chrome", Engine: "chromium", BundleID: "com.google.Chrome", AppPath: "/Applications/Google Chrome.app"},
+		}
+	}
+
+	// 1. Offline status uses safariDiscoverFn (included when supported, omitted when unsupported).
+	safariDiscoverFn = func() browsers.SafariExtensionInfo { return installedInfo }
+	var buf bytes.Buffer
+	if err := run(t.Context(), []string{"status", "--listen", "127.0.0.1:1", "--json"}, &buf); err != nil {
+		t.Fatalf("offline status (supported): %v", err)
+	}
+	var offRep statusReport
+	if err := json.Unmarshal(buf.Bytes(), &offRep); err != nil || offRep.SafariExtension == nil || !offRep.SafariExtension.Installed || offRep.SafariExtension.Version != "v0.1.2-rc.1" {
+		t.Fatalf("expected offline status safari_extension, got %s", buf.String())
+	}
+
+	safariDiscoverFn = func() browsers.SafariExtensionInfo { return browsers.SafariExtensionInfo{Supported: false} }
+	buf.Reset()
+	if err := run(t.Context(), []string{"status", "--listen", "127.0.0.1:1", "--json"}, &buf); err != nil {
+		t.Fatalf("offline status (unsupported): %v", err)
+	}
+	if strings.Contains(buf.String(), `"safari_extension"`) {
+		t.Fatalf("unsupported safari_extension should be omitted, got %s", buf.String())
+	}
+
+	// 2. Live daemon serves safari_extension on status and pair.
+	paths, err := config.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	currentSafari := installedInfo
+	srv, err := daemon.NewServer(daemon.Config{
+		ListenAddr:      "127.0.0.1:0",
+		Paths:           paths,
+		Store:           db,
+		PairingToken:    tok,
+		BrowserDiscover: browserDiscoverFn,
+		SafariDiscover:  func() browsers.SafariExtensionInfo { return currentSafari },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	baseURL, errCh, err := srv.Start(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+	boundAddr := strings.TrimPrefix(baseURL, "http://")
+
+	buf.Reset()
+	if err := run(t.Context(), []string{"status", "--listen", boundAddr, "--json"}, &buf); err != nil {
+		t.Fatalf("live status: %v", err)
+	}
+	var liveRep statusReport
+	if err := json.Unmarshal(buf.Bytes(), &liveRep); err != nil || liveRep.SafariExtension == nil || !liveRep.SafariExtension.Installed {
+		t.Fatalf("expected live status safari_extension from daemon, got %s", buf.String())
+	}
+
+	cases := []struct {
+		name           string
+		args           []string
+		safariState    browsers.SafariExtensionInfo
+		wantHasSafari  bool
+		wantBrowserApp string
+		wantHostOpened bool
+	}{
+		{
+			name:           "safari installed opens browser and host app on darwin",
+			args:           []string{"pair", "--browser", "safari", "--listen", boundAddr, "--json"},
+			safariState:    installedInfo,
+			wantHasSafari:  true,
+			wantBrowserApp: "/Applications/Safari.app",
+			wantHostOpened: runtime.GOOS == "darwin",
+		},
+		{
+			name:           "safari no-open opens neither",
+			args:           []string{"pair", "--browser", "safari", "--no-open", "--listen", boundAddr, "--json"},
+			safariState:    installedInfo,
+			wantHasSafari:  true,
+			wantBrowserApp: "",
+			wantHostOpened: false,
+		},
+		{
+			name:           "safari uninstalled opens browser only",
+			args:           []string{"pair", "--browser", "safari", "--listen", boundAddr, "--json"},
+			safariState:    browsers.SafariExtensionInfo{Supported: true, Installed: false},
+			wantHasSafari:  true,
+			wantBrowserApp: "/Applications/Safari.app",
+			wantHostOpened: false,
+		},
+		{
+			name:           "chrome omits safari_extension and skips host app",
+			args:           []string{"pair", "--browser", "chrome", "--listen", boundAddr, "--json"},
+			safariState:    installedInfo,
+			wantHasSafari:  false,
+			wantBrowserApp: "/Applications/Google Chrome.app",
+			wantHostOpened: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			currentSafari = tc.safariState
+			var gotApp string
+			var hostOpened bool
+			browserOpener = func(_ context.Context, appPath, _ string) error {
+				gotApp = appPath
+				return nil
+			}
+			safariHostOpener = func(_ context.Context, info browsers.SafariExtensionInfo) error {
+				hostOpened = info.HostAppPath == installedInfo.HostAppPath
+				return nil
+			}
+
+			buf.Reset()
+			if err := run(t.Context(), tc.args, &buf); err != nil {
+				t.Fatalf("run %v: %v", tc.args, err)
+			}
+			hasSafari := strings.Contains(buf.String(), `"safari_extension"`)
+			if hasSafari != tc.wantHasSafari {
+				t.Fatalf("hasSafari=%v, want %v (out=%s)", hasSafari, tc.wantHasSafari, buf.String())
+			}
+			if gotApp != tc.wantBrowserApp {
+				t.Fatalf("browserOpener app=%q, want %q", gotApp, tc.wantBrowserApp)
+			}
+			if hostOpened != tc.wantHostOpened {
+				t.Fatalf("hostOpened=%v, want %v", hostOpened, tc.wantHostOpened)
+			}
+		})
 	}
 }

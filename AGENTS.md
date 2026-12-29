@@ -8,7 +8,7 @@ Read [FOCUS.md](FOCUS.md) first for scope and non-goals, and [docs/README.md](do
 
 | Repository | Role & Endpoint | Inbound / Outbound Seam |
 | --- | --- | --- |
-| **`Hebi8/h8c-webchat`** (this repo) | Headless capture daemon (`http://127.0.0.1:17890`) + embedded MV3 browser extension | Receives browser transcript uploads over loopback HTTP (`POST /api/v1/sessions`), coordinates control events over WebSocket / Safari HTTP long-poll, stages in `webchat.db`, and pushes canonical snapshots to local `h8c`. |
+| **`Hebi8/h8c-webchat`** (this repo) | Headless capture daemon (`http://127.0.0.1:17890`) + embedded MV3 browser extension + macOS Safari extension host (`H8CWebChat.app`) | Receives browser transcript uploads over loopback HTTP (`POST /api/v1/sessions`), coordinates control events over WebSocket / Safari HTTP long-poll, stages in `webchat.db`, publishes signed/notarized `H8CWebChat.app` (`H8CWebChatExtension.appex`) for Safari, and pushes canonical snapshots to local `h8c`. |
 | **`Hebi8/hebi8XC` (`h8c`)** | Multi-node raw transcript archive & search mesh (local Unix `control.sock`) | Consumes `POST /v1/sessions/webchat` (`webchat:<provider>:<conv_id>`), handles `POST /v1/sessions/forget`, and reports node identity via `GET /v1/status`. |
 | **`Hebi8/hebi8-spine` (`h8s` & `Spine.app`)** | Continuity CLI/MCP (`h8s`) and macOS desktop workbench (`Spine.app`, `http://127.0.0.1:17880`) | Optional: `h8c-webchat` calls `h8s open --format json` for `GET /api/v1/spine/open` and reads `web_accounts` overrides in memory from `~/.config/hebi8-spine/config.json`. `Spine.app` installs, starts, pairs, and pulls `h8c-webchat` as an optional external plugin. |
 
@@ -17,7 +17,7 @@ Read [FOCUS.md](FOCUS.md) first for scope and non-goals, and [docs/README.md](do
 Run from repository root:
 
 ```sh
-make check              # Full gate: privacy, test-health, fmt, vet, build, Go tests (+race), extension tests
+make check              # Full gate: privacy, test-health, shell syntax, fmt, vet, build, Go tests (+race), extension tests
 make test               # Go tests (CGO_ENABLED=0 + -race) and Node extension tests
 make check-privacy      # Scan worktree, staged index, and full git history for leaked paths/tokens/hosts
 make check-test-health  # Enforce production/test line ceilings, Go test hygiene, and ratchets
@@ -30,7 +30,8 @@ make check-attribution  # Verify commit metadata and trailers contain no AI assi
 - **`internal/daemon/`**: Strict `127.0.0.1:17890` HTTP server, WebSocket hub (`ws.go`, `ws_hub.go`), Safari HTTP long-poll (`POST /api/v1/ext/poll`), auth/CSRF guards (`auth.go`), session/account/triage/browser handlers, and optional `h8s open` hook (`h8s_hook.go`).
 - **`internal/store/`**: Pure-Go SQLite (`modernc.org/sqlite`) staging database (`webchat.db`) for `web_accounts`, `sessions`, `messages` + `messages_fts`, `subsession_queue`, `sync_cursors`, `session_tokens`, and `extension_installs`.
 - **`internal/h8c/`**: Pure-Go Unix-socket HTTP client for `h8c` `control.sock` (`Status`, `IngestWebchat`, `Forget`) and injective `webchat:<provider>:<conv_id>` key formatting (`keys.go`, `types.go`).
-- **`internal/browsers/`**: Zero-TCC macOS browser discovery reading only `/Applications` and `~/Applications` `Info.plist`.
+- **`internal/browsers/`**: Zero-TCC macOS browser and `H8CWebChat.app` Safari `.appex` discovery reading only `/Applications` and `~/Applications` `Info.plist`, plus best-effort LaunchServices/PlugInKit registration (`safari.go`).
+- **`scripts/package-macos-safari-app.sh`**: Builds, inside-out Developer-ID signs, optionally notarizes/staples, and archives the headless macOS `H8CWebChat.app` host embedding `H8CWebChatExtension.appex` (`H8CWebChat-<TAG>-darwin-<GOARCH>.zip`).
 - **`internal/config/`**: XDG path resolution, transparent legacy `spine-webchat` / `spine-client` fallback, `h8c` socket discovery, and atomic `0600` pairing token creation (`EnsureToken`).
 - **`internal/transcript/`**: Sanitized conversation/message/call/artifact wire model and strict identifier validation (`Normalize`).
 - **`internal/buildinfo/`**: Stamped release version and commit metadata reader.

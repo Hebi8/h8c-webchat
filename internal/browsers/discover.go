@@ -147,19 +147,30 @@ func DiscoverInDirs(dirs []string) []Browser {
 	return out
 }
 
-func readBundleInfo(plistPath string) (bundleID, version string, ok bool) {
+func readBundlePlistFields(plistPath string) (map[string]string, bool) {
 	raw, err := os.ReadFile(plistPath)
 	if err != nil || len(raw) == 0 {
-		return "", "", false
+		return nil, false
 	}
 	if bytes.HasPrefix(raw, []byte("bplist")) {
 		converted, cerr := convertBinaryPlist(plistPath)
 		if cerr != nil {
-			return "", "", false
+			return nil, false
 		}
 		raw = converted
 	}
 	fields := parseTopLevelXMLPlistStrings(raw)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	return fields, true
+}
+
+func readBundleInfo(plistPath string) (bundleID, version string, ok bool) {
+	fields, ok := readBundlePlistFields(plistPath)
+	if !ok {
+		return "", "", false
+	}
 	bundleID = strings.TrimSpace(fields["CFBundleIdentifier"])
 	if bundleID == "" {
 		return "", "", false

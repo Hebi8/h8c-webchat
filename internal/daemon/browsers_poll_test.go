@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -453,5 +454,185 @@ func TestDisabledInstallBlocksDiscoveredAccountAndPendingSubsessions(t *testing.
 	pendRes.Body.Close()
 	if pendRes.StatusCode != http.StatusOK || strings.TrimSpace(string(pendBody)) != "[]" {
 		t.Fatalf("expected empty pending subsessions for disabled install, got %d %s", pendRes.StatusCode, pendBody)
+	}
+}
+
+func TestSafariExtensionDiscoveryAndPairAction(t *testing.T) {
+	home := t.TempDir()
+	paths := makeIsolatedPaths(t, home, nil)
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(paths.DBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var (
+		safariMu   sync.Mutex
+		safariInfo = browsers.SafariExtensionInfo{
+			Supported:   true,
+			Installed:   true,
+			HostAppPath: "/Users/alice/Applications/H8CWebChat.app",
+			AppexPath:   "/Users/alice/Applications/H8CWebChat.app/Contents/PlugIns/H8CWebChatExtension.appex",
+			BundleID:    browsers.SafariExtensionBundleID,
+			Version:     "v0.1.2-rc.1",
+		}
+		cmdsMu sync.Mutex
+		cmds   [][]string
+	)
+	resetCmds := func() {
+		cmdsMu.Lock()
+		cmds = nil
+		cmdsMu.Unlock()
+	}
+	snapshotCmds := func() [][]string {
+		cmdsMu.Lock()
+		defer cmdsMu.Unlock()
+		out := make([][]string, len(cmds))
+		copy(out, cmds)
+		return out
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		Paths:        paths,
+		Store:        db,
+		PairingToken: tok,
+		BrowserDiscover: func() []browsers.Browser {
+			return []browsers.Browser{
+				{ID: "safari", Name: "Safari", Engine: "safari", BundleID: "com.apple.Safari", AppPath: "/Applications/Safari.app"},
+				{ID: "chrome", Name: "Google Chrome", Engine: "chromium", BundleID: "com.google.Chrome", AppPath: "/Applications/Google Chrome.app"},
+			}
+		},
+		SafariDiscover: func() browsers.SafariExtensionInfo {
+			safariMu.Lock()
+			defer safariMu.Unlock()
+			return safariInfo
+		},
+		OpenCommand: func(_ context.Context, name string, args ...string) error {
+			cmdsMu.Lock()
+			cmds = append(cmds, append([]string{name}, args...))
+			cmdsMu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-errCh
+	})
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. GET /api/v1/browsers exposes safari_extension.
+	resList, bodyList := doJSON(t, client, "GET", base+"/api/v1/browsers", tok, base, "", nil)
+	if resList.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/browsers status=%d body=%s", resList.StatusCode, bodyList)
+	}
+	var listResp struct {
+		SafariExtension browsers.SafariExtensionInfo `json:"safari_extension"`
+	}
+	if err := json.Unmarshal(bodyList, &listResp); err != nil || !listResp.SafariExtension.Installed || listResp.SafariExtension.Version != "v0.1.2-rc.1" {
+		t.Fatalf("unexpected safari_extension in /api/v1/browsers: %s", bodyList)
+	}
+
+	// 2. Pair safari with no online Safari install syncs registration, opens pair URL, and launches H8CWebChat.app on darwin.
+	resetCmds()
+	resPair, bodyPair := doJSON(t, client, "POST", base+"/api/v1/browsers/action", tok, base, "", map[string]any{
+		"browser_id": "safari",
+		"action":     "pair",
+	})
+	if resPair.StatusCode != http.StatusOK {
+		t.Fatalf("pair safari status=%d body=%s", resPair.StatusCode, bodyPair)
+	}
+	var pairResp struct {
+		PairURL         string                        `json:"pair_url"`
+		SafariExtension *browsers.SafariExtensionInfo `json:"safari_extension"`
+	}
+	if err := json.Unmarshal(bodyPair, &pairResp); err != nil || pairResp.SafariExtension == nil || !pairResp.SafariExtension.Installed {
+		t.Fatalf("expected safari_extension in pair response: %s", bodyPair)
+	}
+	if runtime.GOOS == "darwin" {
+		got := snapshotCmds()
+		if len(got) != 4 ||
+			!strings.HasSuffix(got[0][0], "lsregister") || got[0][2] != safariInfo.HostAppPath ||
+			got[1][0] != "pluginkit" || got[1][2] != safariInfo.AppexPath ||
+			got[2][0] != "open" || got[2][2] != "/Applications/Safari.app" || got[2][3] != pairResp.PairURL ||
+			got[3][0] != "open" || got[3][1] != safariInfo.HostAppPath {
+			t.Fatalf("unexpected darwin safari pair commands (offline): %#v", got)
+		}
+	}
+
+	// 3. Once a Safari extension install is online, pairing Safari skips relaunching H8CWebChat.app.
+	if resHS, bodyHS := doJSON(t, client, "POST", base+"/api/v1/ext/poll", tok, "safari-web-extension://A1B2C3D4-E5F6-4789-ABCD-0123456789AB", "", map[string]any{
+		"install_id": "swci_safari_online",
+		"version":    "0.1.2",
+		"handshake":  true,
+		"wait_ms":    0,
+	}); resHS.StatusCode != http.StatusOK {
+		t.Fatalf("safari poll handshake failed: %d %s", resHS.StatusCode, bodyHS)
+	}
+	resetCmds()
+	if resOnline, bodyOnline := doJSON(t, client, "POST", base+"/api/v1/browsers/action", tok, base, "", map[string]any{
+		"browser_id": "safari",
+		"action":     "pair",
+	}); resOnline.StatusCode != http.StatusOK {
+		t.Fatalf("pair safari online status=%d body=%s", resOnline.StatusCode, bodyOnline)
+	}
+	if runtime.GOOS == "darwin" {
+		got := snapshotCmds()
+		if len(got) != 3 || !strings.HasSuffix(got[0][0], "lsregister") || got[1][0] != "pluginkit" || got[2][2] != "/Applications/Safari.app" {
+			t.Fatalf("expected online safari pair to skip opening host app, got %#v", got)
+		}
+	}
+
+	// 4. no_open=true runs zero commands; non-safari omits safari_extension; uninstalled safari skips host registration.
+	resetCmds()
+	if resNoOpen, _ := doJSON(t, client, "POST", base+"/api/v1/browsers/action", tok, base, "", map[string]any{
+		"browser_id": "safari",
+		"action":     "pair",
+		"no_open":    true,
+	}); resNoOpen.StatusCode != http.StatusOK {
+		t.Fatalf("pair safari no_open status=%d", resNoOpen.StatusCode)
+	}
+	if got := snapshotCmds(); len(got) != 0 {
+		t.Fatalf("expected zero commands for no_open=true, got %#v", got)
+	}
+
+	_, bodyChrome := doJSON(t, client, "POST", base+"/api/v1/browsers/action", tok, base, "", map[string]any{
+		"browser_id": "chrome",
+		"action":     "pair",
+		"no_open":    true,
+	})
+	if bytes.Contains(bodyChrome, []byte(`"safari_extension"`)) {
+		t.Fatalf("non-safari pair response must not include safari_extension: %s", bodyChrome)
+	}
+
+	safariMu.Lock()
+	safariInfo = browsers.SafariExtensionInfo{Supported: true, Installed: false}
+	safariMu.Unlock()
+	resetCmds()
+	if resUninst, _ := doJSON(t, client, "POST", base+"/api/v1/browsers/action", tok, base, "", map[string]any{
+		"browser_id": "safari",
+		"action":     "pair",
+	}); resUninst.StatusCode != http.StatusOK {
+		t.Fatalf("pair uninstalled safari status=%d", resUninst.StatusCode)
+	}
+	if runtime.GOOS == "darwin" {
+		got := snapshotCmds()
+		if len(got) != 1 || got[0][0] != "open" || got[0][2] != "/Applications/Safari.app" {
+			t.Fatalf("expected uninstalled safari pair to only open Safari URL, got %#v", got)
+		}
 	}
 }
