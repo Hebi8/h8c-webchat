@@ -102,6 +102,11 @@ func renderLaunchAgentPlist(binPath, cleanAddr, home string, paths config.Paths,
 <dict>
   <key>Label</key>
   <string>%s</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>%s</string>
+    <string>com.hebi8.spine-client</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
@@ -122,7 +127,7 @@ func renderLaunchAgentPlist(binPath, cleanAddr, home string, paths config.Paths,
   <true/>
 </dict>
 </plist>
-`, xmlEscape(launchAgentLabel), xmlEscape(binPath), xmlEscape(cleanAddr), envXML.String(), xmlEscape(outLog), xmlEscape(errLog))
+`, xmlEscape(launchAgentLabel), xmlEscape(launchAgentLabel), xmlEscape(binPath), xmlEscape(cleanAddr), envXML.String(), xmlEscape(outLog), xmlEscape(errLog))
 }
 
 func unloadLaunchAgent(ctx context.Context, target, plistPath string, removePlist bool) error {

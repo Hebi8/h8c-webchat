@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -59,6 +60,56 @@ func parsePlistEnv(t *testing.T, raw []byte) map[string]string {
 		}
 	}
 	return env
+}
+
+func parsePlistStringArray(t *testing.T, raw []byte, keyName string) []string {
+	t.Helper()
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	dictDepth := 0
+	inTargetArray := false
+	var lastKey string
+	var items []string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			switch el.Name.Local {
+			case "dict":
+				dictDepth++
+			case "key":
+				if dictDepth == 1 {
+					var k string
+					if dec.DecodeElement(&k, &el) == nil {
+						lastKey = strings.TrimSpace(k)
+					}
+				}
+			case "array":
+				if dictDepth == 1 && lastKey == keyName {
+					inTargetArray = true
+				}
+			case "string":
+				if inTargetArray {
+					var v string
+					if dec.DecodeElement(&v, &el) == nil {
+						items = append(items, v)
+					}
+				}
+			}
+		case xml.EndElement:
+			switch el.Name.Local {
+			case "array":
+				if inTargetArray {
+					return items
+				}
+			case "dict":
+				dictDepth--
+			}
+		}
+	}
+	return items
 }
 
 func TestCLIServiceLaunchAgentPreservesLegacyManagedExtDir(t *testing.T) {
@@ -182,6 +233,8 @@ func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
 	plistText := string(rawPlist)
 	for _, want := range []string{
 		"<string>io.github.hebi8.h8c-webchat</string>",
+		"<key>AssociatedBundleIdentifiers</key>",
+		"<string>com.hebi8.spine-client</string>",
 		"<string>/Users/alice/.local/bin/h8c-webchat</string>",
 		"<string>daemon</string>",
 		"<string>--listen</string>",
@@ -193,6 +246,10 @@ func TestCLIServiceLaunchAgentLifecycleAndLegacyMigration(t *testing.T) {
 		if !strings.Contains(plistText, want) {
 			t.Fatalf("plist omitted %q:\n%s", want, plistText)
 		}
+	}
+	wantBundles := []string{"io.github.hebi8.h8c-webchat", "com.hebi8.spine-client"}
+	if gotBundles := parsePlistStringArray(t, rawPlist, "AssociatedBundleIdentifiers"); !reflect.DeepEqual(gotBundles, wantBundles) {
+		t.Fatalf("AssociatedBundleIdentifiers = %v, want %v", gotBundles, wantBundles)
 	}
 
 	// 2. Stop unloads without removing plist; status reports installed=true, loaded=false.
