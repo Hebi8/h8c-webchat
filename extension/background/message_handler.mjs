@@ -68,7 +68,7 @@ export function createMessageHandler({
         redirect: "error",
       });
     } catch {
-      throw new Error("无法连接本机 Spine 服务");
+      throw new Error("无法连接本机 H8C WebChat 服务");
     }
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -190,6 +190,17 @@ export function createMessageHandler({
 
     if (msg.type === "open") {
       if (msg.key !== activeAccount.account_key) throw new Error("账号已切换，请重新打开");
+      const rawQuery = typeof msg.query === "string" ? msg.query.replace(/\0/g, "").trim() : "";
+      const query = rawQuery.length > 8192 ? Array.from(rawQuery).slice(0, 8192).join("") : rawQuery;
+      if (query) {
+        return runDaemon(
+          pair,
+          "spine/open",
+          "POST",
+          { provider, account_key: activeAccount.account_key, query },
+          900,
+        );
+      }
       const q = new URLSearchParams({ provider, account_key: activeAccount.account_key });
       return runDaemon(pair, `spine/open?${q}`, "GET", undefined, 900);
     }

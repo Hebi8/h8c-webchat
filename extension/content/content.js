@@ -12,6 +12,7 @@
   let routeURL = "";
   let override;
   let generation = 0;
+  let openGeneration = 0;
   let sent = false;
   let pending = false;
   let resumeSubmit = null;
@@ -46,17 +47,31 @@
     return Boolean(a && b && a.fallback === b.fallback && a.kind === b.kind && a.raw === b.raw);
   }
 
-  function compatibleLiveSignal(live) {
-    if (!signal) return false;
-    if (live.fallback !== signal.fallback) return false;
-    if (live.raw && signal.raw && live.raw !== signal.raw) return false;
+  function compatibleSignal(base, live) {
+    if (!base) return false;
+    if (live.fallback !== base.fallback) return false;
+    if (live.raw && base.raw && live.raw !== base.raw) return false;
     return true;
   }
 
-  function rollbackUncommittedOpening(target) {
-    if (!lastInjected || !target) return;
-    Spine.removeOpeningPrefix(target, lastInjected.xml);
-    lastInjected = null;
+  function compatibleLiveSignal(live) {
+    return compatibleSignal(signal, live);
+  }
+
+  function rollbackUncommittedOpening(target, xml = lastInjected?.xml) {
+    if (!xml || !target) return;
+    Spine.removeOpeningPrefix(target, xml);
+    if (lastInjected?.xml === xml) lastInjected = null;
+  }
+
+  function currentTurnQuery(target = Spine.editor(provider)) {
+    if (!target || !Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) {
+      return "";
+    }
+    const draft = Spine.readEditor(target) || "";
+    const trimmed = draft.trim();
+    if (!trimmed || Spine.hasOpening(draft)) return "";
+    return trimmed;
   }
 
   async function configure(type, fields = {}, preview = false) {
@@ -92,8 +107,18 @@
       capsule.render(account, offline, type === "route" && !changed);
       updateRound();
       if (!pending && (changed || preview) && route.inject_mode !== "off") {
-        const result = await send("open", { key: route.account_key, hint });
-        if (id === generation && result?.account?.account_key === route.account_key && result.xml) {
+        const openID = ++openGeneration;
+        const result = await send("open", {
+          key: route.account_key,
+          hint,
+          query: currentTurnQuery(),
+        });
+        if (
+          id === generation &&
+          openID === openGeneration &&
+          result?.account?.account_key === route.account_key &&
+          result.xml
+        ) {
           capsule.lens(result);
         }
       }
@@ -156,6 +181,7 @@
     const start = currentRoute();
     const liveAtStart = Spine.accountSignal(provider, location.pathname);
     if (start !== routeURL || (!account && !sameSignal(signal, liveAtStart))) scan();
+    let startSignal = signal?.raw ? signal : liveAtStart.raw ? liveAtStart : signal || liveAtStart;
 
     // Never allow a leftover extension-injected opening from Account A to pass through after switching to Account B!
     if (
@@ -195,12 +221,10 @@
     let key = "";
     let timeout = null;
     let accountSwitched = false;
-    let prependedHere = false;
+    let prependedXML = "";
 
     try {
       if (!account) {
-        const initialRaw = signal?.raw || "";
-        const initialFallback = signal?.fallback || "";
         await new Promise((resolve) => {
           resumeSubmit = resolve;
           timeout = setTimeout(resolve, 500);
@@ -210,19 +234,26 @@
         if (!stillCurrent() || original !== Spine.readEditor(target)) return;
         const afterWait = Spine.accountSignal(provider, location.pathname);
         if (
-          (initialFallback && initialFallback !== afterWait.fallback) ||
-          (initialRaw && afterWait.raw && initialRaw !== afterWait.raw)
+          !compatibleSignal(startSignal, afterWait) ||
+          (signal && !compatibleSignal(startSignal, signal))
         ) {
           accountSwitched = true;
           scan();
           return capsule.status("账号已切换，请重新发送");
+        }
+        if (!startSignal.raw && (afterWait.raw || signal?.raw)) {
+          startSignal = afterWait.raw ? afterWait : signal;
         }
       }
 
       const route = account?.route;
       key = route?.account_key || "";
       const liveHint = Spine.accountSignal(provider, location.pathname);
-      if (account && !compatibleLiveSignal(liveHint)) {
+      if (
+        !compatibleSignal(startSignal, liveHint) ||
+        (signal && !compatibleSignal(startSignal, signal)) ||
+        (account && !compatibleLiveSignal(liveHint))
+      ) {
         accountSwitched = true;
         scan();
         return capsule.status("账号已切换，请重新发送");
@@ -230,27 +261,38 @@
 
       if (armed(route?.inject_mode) && key) {
         const id = generation;
+        const openID = ++openGeneration;
         const result = await Promise.race([
-          send("open", { key, hint: liveHint }),
+          send("open", { key, hint: liveHint, query: original.trim() }),
           new Promise((_, reject) => {
             timeout = setTimeout(() => reject(new Error("离线")), 950);
           }),
         ]);
+        const liveAfterOpen = Spine.accountSignal(provider, location.pathname);
+        const liveRoute = account?.route;
         if (
           id === generation &&
-          armed(route.inject_mode) &&
+          openID === openGeneration &&
+          liveRoute &&
+          armed(liveRoute.inject_mode) &&
+          liveRoute.inject_mode === route.inject_mode &&
+          liveRoute.scope === route.scope &&
+          liveRoute.domain === route.domain &&
+          liveRoute.account_key === key &&
           result?.account?.inject_mode === route.inject_mode &&
           result?.account?.scope === route.scope &&
           result?.account?.domain === route.domain &&
           result?.account?.account_key === key &&
           stillCurrent() &&
-          compatibleLiveSignal(Spine.accountSignal(provider, location.pathname)) &&
+          compatibleSignal(startSignal, liveAfterOpen) &&
+          compatibleLiveSignal(liveAfterOpen) &&
           original === Spine.readEditor(target)
         ) {
           if (Spine.prepend(target, result.xml)) {
-            prependedHere = true;
+            prependedXML = result.xml;
             lastInjected = { key, xml: result.xml };
-            await Promise.resolve();
+            capsule.lens(result);
+            await new Promise((resolve) => setTimeout(resolve, 0));
           }
         }
       } else if (!account) {
@@ -259,7 +301,7 @@
     } catch (error) {
       if ((error?.message || "").includes("账号已切换")) {
         accountSwitched = true;
-        if (prependedHere) rollbackUncommittedOpening(target);
+        if (prependedXML) rollbackUncommittedOpening(target, prependedXML);
         scan();
         return capsule.status("账号已切换，请重新发送");
       }
@@ -270,15 +312,16 @@
     }
 
     if (accountSwitched || !stillCurrent()) {
-      if (prependedHere) rollbackUncommittedOpening(target);
+      if (prependedXML) rollbackUncommittedOpening(target, prependedXML);
       return;
     }
+    const liveAtEnd = Spine.accountSignal(provider, location.pathname);
     if (
-      account &&
-      (!compatibleLiveSignal(Spine.accountSignal(provider, location.pathname)) ||
-        key !== account.route.account_key)
+      !compatibleSignal(startSignal, liveAtEnd) ||
+      (signal && !compatibleSignal(startSignal, signal)) ||
+      (account && (!compatibleLiveSignal(liveAtEnd) || (key && key !== account.route.account_key)))
     ) {
-      if (prependedHere) rollbackUncommittedOpening(target);
+      if (prependedXML) rollbackUncommittedOpening(target, prependedXML);
       scan();
       return capsule.status("账号已切换，请重新发送");
     }
@@ -342,6 +385,8 @@
     attributeFilter: [
       "class",
       "style",
+      "hidden",
+      "contenteditable",
       "data-theme",
       "aria-label",
       "aria-busy",

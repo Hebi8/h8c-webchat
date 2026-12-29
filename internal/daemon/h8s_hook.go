@@ -156,7 +156,32 @@ func (s *Server) resolveH8SBin() string {
 	return ""
 }
 
-func (s *Server) runH8SOpen(ctx context.Context, bin, scope, domain, mode, tier string) (map[string]any, error) {
+const maxOpeningQueryRunes = 8192
+
+func sanitizeOpeningQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	clean := strings.ReplaceAll(raw, "\x00", "")
+	clean = strings.ToValidUTF8(clean, "")
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(clean) <= maxOpeningQueryRunes {
+		return clean
+	}
+	count := 0
+	for i := range clean {
+		if count == maxOpeningQueryRunes {
+			return clean[:i]
+		}
+		count++
+	}
+	return clean
+}
+
+func (s *Server) runH8SOpen(ctx context.Context, bin, scope, domain, mode, tier, query string) (map[string]any, error) {
 	if scope == "" {
 		scope = "workspace:general"
 	}
@@ -166,6 +191,9 @@ func (s *Server) runH8SOpen(ctx context.Context, bin, scope, domain, mode, tier 
 	}
 	if tier != "" {
 		args = append(args, "--tier", tier)
+	}
+	if query != "" {
+		args = append(args, "--query="+query)
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -222,7 +250,49 @@ func (s *Server) handleSpineOpen(w http.ResponseWriter, r *http.Request) {
 	domain := strings.TrimSpace(q.Get("domain"))
 	mode := strings.TrimSpace(q.Get("mode"))
 	tier := strings.TrimSpace(q.Get("tier"))
+	query := sanitizeOpeningQuery(q.Get("query"))
 	preview := q.Get("preview") == "1"
+
+	if r.Method == http.MethodPost {
+		var req struct {
+			Provider   string `json:"provider"`
+			AccountKey string `json:"account_key"`
+			Scope      string `json:"scope"`
+			Domain     string `json:"domain"`
+			Mode       string `json:"mode"`
+			Tier       string `json:"tier"`
+			Query      string `json:"query"`
+			Preview    bool   `json:"preview"`
+		}
+		if err := readOptionalJSON(w, r, 64*1024, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if v := strings.TrimSpace(req.Provider); v != "" {
+			provider = v
+		}
+		if v := strings.TrimSpace(req.AccountKey); v != "" {
+			accountKey = v
+		}
+		if v := strings.TrimSpace(req.Scope); v != "" {
+			scope = v
+		}
+		if v := strings.TrimSpace(req.Domain); v != "" {
+			domain = v
+		}
+		if v := strings.TrimSpace(req.Mode); v != "" {
+			mode = v
+		}
+		if v := strings.TrimSpace(req.Tier); v != "" {
+			tier = v
+		}
+		if v := sanitizeOpeningQuery(req.Query); v != "" {
+			query = v
+		}
+		if req.Preview {
+			preview = true
+		}
+	}
 
 	if !preview && s.isInstallDisabled(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -262,7 +332,7 @@ func (s *Server) handleSpineOpen(w http.ResponseWriter, r *http.Request) {
 
 	openCtx, cancel := context.WithTimeout(r.Context(), 850*time.Millisecond)
 	defer cancel()
-	payload, err := s.runH8SOpen(openCtx, h8sBin, scope, domain, mode, tier)
+	payload, err := s.runH8SOpen(openCtx, h8sBin, scope, domain, mode, tier, query)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, http.StatusOK, emptyOpeningPayload(route))

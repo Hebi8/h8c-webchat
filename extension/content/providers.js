@@ -17,10 +17,10 @@
     },
     chatgpt: {
       editor:
-        '[data-composer-input][contenteditable="true"], [data-chatgpt-composer] .ProseMirror[contenteditable="true"], #prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
-      send: '[data-chatgpt-composer] button[type="submit"], form:has([data-composer-input]) button[type="submit"], button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
+        '[data-composer-markdown][contenteditable="true"], [data-composer-input] [contenteditable="true"], [data-composer-input][contenteditable="true"], form[data-composer-placement] .ProseMirror[contenteditable="true"], [data-thread-find-composer] .ProseMirror[contenteditable="true"], [data-chatgpt-composer] .ProseMirror[contenteditable="true"], #prompt-textarea[contenteditable="true"], #prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
+      send: 'button[data-composer-primary-action][type="submit"]:not([data-testid="stop-button"]), form[data-composer-placement] button[type="submit"]:not([data-testid="stop-button"]), [data-chatgpt-composer] button[type="submit"]:not([data-testid="stop-button"]), form:has([data-composer-input]) button[type="submit"]:not([data-testid="stop-button"]), button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
       profile:
-        'button[aria-label*="profile menu" i], button[aria-label*="个人资料菜单"], button[aria-label*="プロフィール メニュー"], button[aria-label*="プロフィールメニュー"], [data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
+        'button[aria-label*="profile menu" i], button[aria-label*="个人资料菜单"], button[aria-label*="個人資料"], button[aria-label*="プロフィール メニュー"], button[aria-label*="プロフィールメニュー"], [data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
       user: '[data-accepted-prompt-id], [data-message-author-role="user"]',
       assistant: '[data-chatgpt-assistant-response], [data-message-author-role="assistant"]',
       userBody: "[data-user-message-bubble] .whitespace-pre-wrap",

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -477,6 +478,201 @@ echo '{"xml":"<spine_context scope=\"repo:Hebi8/h8c-webchat\">hello</spine_conte
 	resView, rawView := doJSON(t, client, "GET", base+"/api/v1/spine/view", tok, "", "", nil)
 	if resView.StatusCode != http.StatusOK || !bytes.Contains(rawView, []byte(`"service":"h8c-webchat"`)) {
 		t.Fatalf("unexpected /api/v1/spine/view: %d %s", resView.StatusCode, rawView)
+	}
+}
+
+func TestSpineOpenDynamicQueryAndPostContract(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake h8s test runs on unix")
+	}
+	if got := sanitizeOpeningQuery("  hello\x00\xffworld  "); got != "helloworld" {
+		t.Fatalf("sanitizeOpeningQuery NUL/UTF8 = %q, want %q", got, "helloworld")
+	}
+	if got := sanitizeOpeningQuery(" \x00\xff "); got != "" {
+		t.Fatalf("sanitizeOpeningQuery blank = %q, want empty", got)
+	}
+	longRunes := sanitizeOpeningQuery(strings.Repeat("测", maxOpeningQueryRunes+500))
+	if utf8.RuneCountInString(longRunes) != maxOpeningQueryRunes || longRunes != strings.Repeat("测", maxOpeningQueryRunes) {
+		t.Fatalf("sanitizeOpeningQuery rune cap = %d, want %d", utf8.RuneCountInString(longRunes), maxOpeningQueryRunes)
+	}
+
+	base, srv, db, _, tok := startTestDaemon(t, nil, nil)
+	if _, err := db.UpsertAccount(store.Account{
+		Provider: "gemini", AccountKey: "gemini:work1", Scope: "repo:Hebi8/h8c-webchat", Domain: "work", InjectMode: "auto",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpsertAccount(store.Account{
+		Provider: "gemini", AccountKey: "gemini:off1", Scope: "workspace:general", Domain: "life", InjectMode: "off",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RegisterPairedExtensionInstall("swci_paused_open", "chrome", "Chrome", "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	pausedOff := false
+	if _, err := db.UpdateExtensionInstall("swci_paused_open", &pausedOff, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptDir := t.TempDir()
+	argsFile := filepath.Join(scriptDir, "args.txt")
+	fakeH8S := filepath.Join(scriptDir, "h8s")
+	script := "#!/bin/sh\n" +
+		": > '" + argsFile + "'\n" +
+		"for arg in \"$@\"; do\n" +
+		"  printf '%s\\n---ENDARG---\\n' \"$arg\" >> '" + argsFile + "'\n" +
+		"done\n" +
+		"echo '{\"xml\":\"<spine_context>dynamic</spine_context>\",\"sections\":{\"trunk_included\":1}}'\n"
+	if err := os.WriteFile(fakeH8S, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(fakeH8S).CombinedOutput(); err != nil {
+		t.Fatalf("warm up fake h8s: %v (%s)", err, out)
+	}
+	srv.paths.H8SBin = fakeH8S
+
+	readArgs := func() []string {
+		t.Helper()
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argsFile: %v", err)
+		}
+		parts := strings.Split(string(raw), "\n---ENDARG---\n")
+		if len(parts) > 0 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		return parts
+	}
+	findQueryArg := func(args []string) (string, bool) {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--query=") {
+				return strings.TrimPrefix(a, "--query="), true
+			}
+		}
+		return "", false
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	doOpen := func(method, path string, headers map[string]string, rawBody []byte) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if rawBody != nil {
+			rdr = bytes.NewReader(rawBody)
+		}
+		req, err := http.NewRequest(method, base+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if rawBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		out, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, out
+	}
+
+	// 1. POST forwards sanitized --query=..., strips NULs, preserves leading dashes, and caps at 8,192 runes.
+	_ = os.Remove(argsFile)
+	hugeQuery := "  --leading\x00" + strings.Repeat("测", maxOpeningQueryRunes+200) + "  "
+	res, raw := doJSON(t, client, "POST", base+"/api/v1/spine/open", tok, "", "", map[string]any{
+		"provider":    "gemini",
+		"account_key": "gemini:work1",
+		"query":       hugeQuery,
+	})
+	if res.StatusCode != http.StatusOK || !bytes.Contains(raw, []byte("<spine_context>dynamic</spine_context>")) {
+		t.Fatalf("POST /spine/open with query: %d %s", res.StatusCode, raw)
+	}
+	gotQuery, hasQuery := findQueryArg(readArgs())
+	wantQuery := "--leading" + strings.Repeat("测", maxOpeningQueryRunes-len("--leading"))
+	if !hasQuery || utf8.RuneCountInString(gotQuery) != maxOpeningQueryRunes || gotQuery != wantQuery {
+		t.Fatalf("forwarded --query mismatch: has=%v runes=%d prefix=%q", hasQuery, utf8.RuneCountInString(gotQuery), gotQuery[:min(24, len(gotQuery))])
+	}
+
+	// 2. Empty/whitespace query omits --query flag; GET ?query=... forwards it; POST body overrides URL defaults.
+	_ = os.Remove(argsFile)
+	resEmpty, _ := doJSON(t, client, "POST", base+"/api/v1/spine/open", tok, "", "", map[string]any{
+		"provider": "gemini", "account_key": "gemini:work1", "query": " \x00 ",
+	})
+	if resEmpty.StatusCode != http.StatusOK {
+		t.Fatalf("POST empty query status=%d", resEmpty.StatusCode)
+	}
+	if q, ok := findQueryArg(readArgs()); ok {
+		t.Fatalf("expected --query omitted on empty query, got %q", q)
+	}
+
+	_ = os.Remove(argsFile)
+	resGet, _ := doJSON(t, client, "GET", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:work1&query=deploy+check", tok, "", "", nil)
+	if resGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET ?query status=%d", resGet.StatusCode)
+	}
+	if q, ok := findQueryArg(readArgs()); !ok || q != "deploy check" {
+		t.Fatalf("GET forwarded --query=%q (ok=%v), want %q", q, ok, "deploy check")
+	}
+
+	_ = os.Remove(argsFile)
+	resOverride, _ := doJSON(t, client, "POST", base+"/api/v1/spine/open?provider=gemini&account_key=gemini:work1&mode=url-mode&tier=url-tier&query=url-q", tok, "", "", map[string]any{
+		"scope": "repo:override", "domain": "override-dom", "tier": "body-tier", "query": "body-q",
+	})
+	if resOverride.StatusCode != http.StatusOK {
+		t.Fatalf("POST override status=%d", resOverride.StatusCode)
+	}
+	argsJoined := strings.Join(readArgs(), "\n")
+	for _, want := range []string{"--scope\nrepo:override", "--domain=override-dom", "--mode\nurl-mode", "--tier\nbody-tier", "--query=body-q"} {
+		if !strings.Contains(argsJoined, want) {
+			t.Fatalf("expected %q in h8s args:\n%s", want, argsJoined)
+		}
+	}
+
+	// 3. Invalid or oversized (>64KiB) POST JSON body returns 400.
+	if rBad, _ := doOpen("POST", "/api/v1/spine/open", nil, []byte("{bad")); rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed JSON, got %d", rBad.StatusCode)
+	}
+	oversized := []byte(`{"query":"` + strings.Repeat("a", 65*1024) + `"}`)
+	if rBig, _ := doOpen("POST", "/api/v1/spine/open", nil, oversized); rBig.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on oversized JSON body, got %d", rBig.StatusCode)
+	}
+
+	// 4. Paused install & inject_mode=off on POST short-circuit unless preview is true.
+	_ = os.Remove(argsFile)
+	pausedBody, _ := json.Marshal(map[string]any{"provider": "gemini", "account_key": "gemini:work1", "query": "paused-q"})
+	rPaused, rawPaused := doOpen("POST", "/api/v1/spine/open", map[string]string{"X-Spine-Install-ID": "swci_paused_open"}, pausedBody)
+	if rPaused.StatusCode != http.StatusOK || !bytes.Contains(rawPaused, []byte(`"paused":true`)) {
+		t.Fatalf("expected paused short-circuit on POST, got %d %s", rPaused.StatusCode, rawPaused)
+	}
+	if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+		t.Fatal("h8s open must not run for paused install")
+	}
+
+	_ = os.Remove(argsFile)
+	offBody, _ := json.Marshal(map[string]any{"provider": "gemini", "account_key": "gemini:off1", "query": "off-q"})
+	rOff, rawOff := doOpen("POST", "/api/v1/spine/open", nil, offBody)
+	if rOff.StatusCode != http.StatusOK || !bytes.Contains(rawOff, []byte(`"xml":""`)) {
+		t.Fatalf("expected empty xml for inject_mode=off on POST, got %d %s", rOff.StatusCode, rawOff)
+	}
+	if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+		t.Fatal("h8s open must not run when inject_mode=off without preview")
+	}
+
+	_ = os.Remove(argsFile)
+	previewBody, _ := json.Marshal(map[string]any{"provider": "gemini", "account_key": "gemini:off1", "query": "preview-q", "preview": true})
+	rPrev, rawPrev := doOpen("POST", "/api/v1/spine/open", map[string]string{"X-Spine-Install-ID": "swci_paused_open"}, previewBody)
+	if rPrev.StatusCode != http.StatusOK || !bytes.Contains(rawPrev, []byte("<spine_context>dynamic</spine_context>")) {
+		t.Fatalf("expected preview=true POST to bypass pause and inject_mode=off, got %d %s", rPrev.StatusCode, rawPrev)
+	}
+	if q, ok := findQueryArg(readArgs()); !ok || q != "preview-q" {
+		t.Fatalf("preview POST forwarded --query=%q (ok=%v), want %q", q, ok, "preview-q")
 	}
 }
 

@@ -293,6 +293,7 @@ func (s *Server) registerRoutes() {
 
 	// Optional Spine opening capsule hook & popup compatibility
 	s.mux.HandleFunc("GET /api/v1/spine/open", s.guardAuth(s.handleSpineOpen))
+	s.mux.HandleFunc("POST /api/v1/spine/open", s.guardAuth(s.handleSpineOpen))
 	s.mux.HandleFunc("GET /api/v1/spine/view", s.guardAuth(s.handleSpineView))
 
 	// Local H8C status & forget sync

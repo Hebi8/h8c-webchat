@@ -64,7 +64,7 @@ Usage:
   h8c-webchat daemon          [--listen 127.0.0.1:17890] [--print-token] [--json]
   h8c-webchat service         <install|uninstall|start|stop|status> [--listen 127.0.0.1:17890] [--json]
   h8c-webchat status          [--listen 127.0.0.1:17890] [--json]
-  h8c-webchat pair            [--browser ID] [--no-open] [--listen 127.0.0.1:17890] [--json]
+  h8c-webchat pair            [--browser ID] [--reveal-ext] [--no-open] [--listen 127.0.0.1:17890] [--json]
   h8c-webchat pull            [--provider gemini|chatgpt|claude] [--listen 127.0.0.1:17890] [--json]
 `)
 }
