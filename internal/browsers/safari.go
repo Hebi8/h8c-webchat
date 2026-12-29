@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 )
 
@@ -52,22 +51,17 @@ func DiscoverSafariExtensionInDirs(dirs []string) SafariExtensionInfo {
 			continue
 		}
 		hostAppPath := filepath.Join(dir, SafariHostAppName)
-		hostReleaseVer := ""
-		if hostFields, ok := readBundlePlistFields(filepath.Join(hostAppPath, "Contents", "Info.plist")); ok {
-			if hostID := strings.TrimSpace(hostFields["CFBundleIdentifier"]); hostID != "" && hostID != SafariHostBundleID {
-				continue
-			}
-			hostReleaseVer = strings.TrimSpace(hostFields["H8CReleaseVersion"])
+		hostFields, ok := readBundlePlistFields(filepath.Join(hostAppPath, "Contents", "Info.plist"))
+		if !ok || strings.TrimSpace(hostFields["CFBundleIdentifier"]) != SafariHostBundleID {
+			continue
 		}
+		hostReleaseVer := strings.TrimSpace(hostFields["H8CReleaseVersion"])
 
 		pluginsDir := filepath.Join(hostAppPath, "Contents", "PlugIns")
 		entries, err := os.ReadDir(pluginsDir)
 		if err != nil {
 			continue
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
-		var fallback *SafariExtensionInfo
 		for _, entry := range entries {
 			name := entry.Name()
 			if !strings.HasSuffix(name, ".appex") {
@@ -75,17 +69,14 @@ func DiscoverSafariExtensionInDirs(dirs []string) SafariExtensionInfo {
 			}
 			appexPath := filepath.Join(pluginsDir, name)
 			bundleID, appexVer, ok := readBundleInfo(filepath.Join(appexPath, "Contents", "Info.plist"))
-			if !ok {
-				continue
-			}
-			if bundleID != SafariExtensionBundleID && !strings.HasPrefix(bundleID, SafariHostBundleID+".") {
+			if !ok || bundleID != SafariExtensionBundleID {
 				continue
 			}
 			ver := hostReleaseVer
 			if ver == "" {
 				ver = appexVer
 			}
-			cand := SafariExtensionInfo{
+			return SafariExtensionInfo{
 				Supported:   true,
 				Installed:   true,
 				HostAppPath: hostAppPath,
@@ -93,16 +84,6 @@ func DiscoverSafariExtensionInDirs(dirs []string) SafariExtensionInfo {
 				BundleID:    bundleID,
 				Version:     ver,
 			}
-			if bundleID == SafariExtensionBundleID {
-				return cand
-			}
-			if fallback == nil {
-				copyCand := cand
-				fallback = &copyCand
-			}
-		}
-		if fallback != nil {
-			return *fallback
 		}
 	}
 	return info

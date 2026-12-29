@@ -12,7 +12,7 @@ check-test-health:
 	bash scripts/check-test-health.sh
 
 check-scripts:
-	bash -n scripts/*.sh
+	@for f in scripts/*.sh; do bash -n "$$f" || exit 1; done
 
 check-attribution:
 	python3 scripts/check-attribution.py

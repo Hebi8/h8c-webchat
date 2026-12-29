@@ -179,7 +179,28 @@ func TestDiscoverSafariExtensionInDirs(t *testing.T) {
 			wantInstalled: false,
 		},
 		{
-			name: "ignores unrelated appex bundle identifier",
+			name: "ignores missing host Info.plist",
+			setup: func(t *testing.T) ([]string, string, string) {
+				userApps := filepath.Join(t.TempDir(), "UserApps")
+				writeSafariHostBundle(t, userApps, "", "H8CWebChatExtension.appex", validAppexPlist)
+				return []string{userApps}, "", ""
+			},
+			wantInstalled: false,
+		},
+		{
+			name: "ignores host Info.plist without bundle identifier",
+			setup: func(t *testing.T) ([]string, string, string) {
+				userApps := filepath.Join(t.TempDir(), "UserApps")
+				writeSafariHostBundle(t, userApps, `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>H8CReleaseVersion</key><string>v0.1.2</string>
+</dict></plist>`, "H8CWebChatExtension.appex", validAppexPlist)
+				return []string{userApps}, "", ""
+			},
+			wantInstalled: false,
+		},
+		{
+			name: "ignores unrelated and same-prefix wrong appex bundle identifiers",
 			setup: func(t *testing.T) ([]string, string, string) {
 				userApps := filepath.Join(t.TempDir(), "UserApps")
 				writeSafariHostBundle(t, userApps, `<?xml version="1.0" encoding="UTF-8"?>
@@ -187,7 +208,7 @@ func TestDiscoverSafariExtensionInDirs(t *testing.T) {
   <key>CFBundleIdentifier</key><string>io.github.hebi8.h8c-webchat.app</string>
 </dict></plist>`, "Other.appex", `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.example.Other.Extension</string>
+  <key>CFBundleIdentifier</key><string>io.github.hebi8.h8c-webchat.app.Other</string>
 </dict></plist>`)
 				return []string{userApps}, "", ""
 			},
